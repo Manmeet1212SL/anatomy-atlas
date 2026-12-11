@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Anatomy Atlas</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="loading-overlay" role="status" aria-live="polite">
+    <div class="loading-card">
+      <div class="loading-spinner" aria-hidden="true"></div>
+      <h1 class="loading-title">Anatomy Atlas</h1>
+      <p id="loading-status">Initializing 3D engine...</p>
+    </div>
+  </div>
+
+  <div class="app-shell" id="app-shell">
+    <aside id="sidebar" aria-label="Anatomy controls">
+      <header class="sidebar-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-text">Anatomy Atlas</span>
+        </div>
+        <div class="header-actions">
+          <button type="button" class="icon-btn" id="btn-open-data" title="Export &amp; Import data" aria-label="Export and import data">
+            Data
+          </button>
+          <button type="button" class="icon-btn" id="btn-open-about" title="About &amp; keyboard shortcuts" aria-label="About and keyboard shortcuts">
+            ?
+          </button>
+          <button type="button" class="icon-btn" id="btn-collapse-sidebar" title="Collapse sidebar" aria-label="Collapse sidebar" aria-expanded="true">
+            &laquo;
+          </button>
+        </div>
+      </header>
+
+      <nav class="mode-tabs" role="tablist" aria-label="Atlas modes">
+        <button type="button" class="mode-tab active" role="tab" id="tab-explore" aria-selected="true" aria-controls="panel-explore" data-mode="explore">
+          Explore
+        </button>
+        <button type="button" class="mode-tab" role="tab" id="tab-find" aria-selected="false" aria-controls="panel-find" data-mode="find">
+          Find It
+        </button>
+        <button type="button" class="mode-tab" role="tab" id="tab-name" aria-selected="false" aria-controls="panel-name" data-mode="name">
+          Name It
+        </button>
+        <button type="button" class="mode-tab" role="tab" id="tab-dissect" aria-selected="false" aria-controls="panel-dissect" data-mode="dissect">
+          Dissect
+        </button>
+      </nav>
+
+      <!-- EXPLORE PANEL -->
+      <section class="tab-panel active" id="panel-explore" role="tabpanel" aria-labelledby="tab-explore">
+        <div class="search-bar">
+          <div class="search-input-wrap">
+            <input type="search" id="search-input" placeholder="Search structures... (/)" aria-label="Search anatomical structures" autocomplete="off">
+            <button type="button" id="btn-clear-search" class="clear-btn hidden" aria-label="Clear search">&times;</button>
+          </div>
+          <button type="button" id="btn-filter-bookmarked" class="chip-toggle" aria-pressed="false" title="Show only bookmarked structures">
+            &#9733; Saved
+          </button>
+        </div>
+
+        <section class="accordion-section" id="systems-section">
+          <div class="section-header">
+            <button type="button" class="section-toggle" id="btn-toggle-systems" aria-expanded="false" aria-controls="systems-body">
+              <span class="caret" aria-hidden="true">&#9662;</span>
+              <span>Systems &amp; Layer Peel</span>
+              <span id="systems-active-pill" class="count-pill">2/10</span>
+            </button>
+            <div class="section-actions">
+              <button type="button" class="mini-btn" id="btn-show-all">All</button>
+              <button type="button" class="mini-btn" id="btn-hide-all">None</button>
+            </div>
+          </div>
+
+          <div class="systems-body hidden" id="systems-body">
+            <div class="peel-box">
+              <div class="peel-header">
+                <label for="peel-slider">Layer Peel</label>
+                <span id="peel-readout" class="peel-readout">Custom</span>
+              </div>
+              <input type="range" id="peel-slider" min="0" max="100" value="50" aria-label="Layer peel depth from skin to bone">
+              <div class="peel-labels" aria-hidden="true">
+                <span>Skin</span>
+                <span>Muscle</span>
+                <span>Bone</span>
+              </div>
+            </div>
+
+            <div id="systems-list" class="systems-list" role="list"></div>
+
+            <div class="systems-opacity-bar">
+              <button type="button" class="opacity-expander-btn" id="btn-toggle-opacity" aria-expanded="false" aria-controls="systems-list">
+                <span class="caret" aria-hidden="true">&#9662;</span>
+                <span>Opacity controls</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <div class="tree-toolbar">
+          <span class="tree-title">Structures <span id="tree-count" class="count-pill">0</span></span>
+          <div class="tree-toolbar-actions">
+            <button type="button" class="mini-btn" id="btn-expand-tree">Expand</button>
+            <button type="button" class="mini-btn" id="btn-collapse-tree">Collapse</button>
+          </div>
+        </div>
+
+        <div id="tree-viewport" class="tree-viewport" tabindex="0" aria-label="Anatomical structures tree">
+          <div id="tree-spacer" class="tree-spacer">
+            <div id="tree-items" class="tree-items"></div>
+          </div>
+          <div id="tree-empty" class="tree-empty hidden">No matching structures.</div>
+        </div>
+      </section>
+
+      <!-- FIND IT QUIZ PANEL -->
+      <section class="tab-panel hidden" id="panel-find" role="tabpanel" aria-labelledby="tab-find">
+        <div class="quiz-pane" id="find-quiz-pane"></div>
+      </section>
+
+      <!-- NAME IT QUIZ PANEL -->
+      <section class="tab-panel hidden" id="panel-name" role="tabpanel" aria-labelledby="tab-name">
+        <div class="quiz-pane" id="name-quiz-pane"></div>
+      </section>
+
+      <!-- DISSECT GAME PANEL -->
+      <section class="tab-panel hidden" id="panel-dissect" role="tabpanel" aria-labelledby="tab-dissect">
+        <div class="dissect-pane" id="dissect-pane"></div>
+      </section>
+
+      <footer class="sidebar-footer">
+        Model data: BodyParts3D, &copy; The Database Center for Life Science, licensed CC BY 4.0 (dbcls.rois.ac.jp)
+      </footer>
+    </aside>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+    <main id="viewport-wrap">
+      <div class="viewport-topbar">
+        <button type="button" id="btn-open-sidebar" class="topbar-menu-btn hidden" title="Show sidebar" aria-label="Show sidebar" aria-expanded="false">
+          &raquo; Menu
+        </button>
+
+        <div class="viewport-toolbar viewport-toolbar-top" role="toolbar" aria-label="Camera view controls">
+          <div class="btn-group">
+            <button type="button" class="vp-btn" data-view="front">Front</button>
+            <button type="button" class="vp-btn" data-view="back">Back</button>
+            <button type="button" class="vp-btn" data-view="left">Left</button>
+            <button type="button" class="vp-btn" data-view="right">Right</button>
+            <button type="button" class="vp-btn" data-view="top">Top</button>
+            <button type="button" class="vp-btn" data-view="bottom">Bottom</button>
+            <button type="button" class="vp-btn" data-view="reset" title="Reset view (R)">Reset</button>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="vp-btn" id="btn-auto-rotate" aria-pressed="false" title="Toggle auto-rotate">
+              Rotate
+            </button>
+            <button type="button" class="vp-btn active" id="btn-focus-mode" aria-pressed="true" title="Dim non-selected structures when one is selected">
+              Focus
+            </button>
+          </div>
+          <div class="btn-group names-toggle-group" role="group" aria-label="Structure naming language">
+            <span class="toolbar-label">Names:</span>
+            <button type="button" class="vp-btn active" data-names-mode="en" aria-pressed="true">English</button>
+            <button type="button" class="vp-btn" data-names-mode="la" aria-pressed="false">Latin</button>
+            <button type="button" class="vp-btn" data-names-mode="both" aria-pressed="false">Both</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="viewport-main">
+        <div id="canvas-stage" class="canvas-stage">
+          <canvas id="viewport-canvas" aria-label="3D anatomy viewport"></canvas>
+          <div id="dissect-flash" class="dissect-flash hidden" aria-hidden="true"></div>
+          <div id="dissect-hud" class="dissect-hud hidden" role="region" aria-label="Dissection HUD"></div>
+          <div id="dissect-tray" class="dissect-tray hidden" role="region" aria-label="Dissected structures tray"></div>
+          <div id="hover-tooltip" class="hover-tooltip hidden" role="status" aria-hidden="true"></div>
+          <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+        </div>
+
+        <section id="info-card" class="info-card hidden" aria-label="Selected structure details">
+          <div class="info-card-header">
+            <div class="info-badges">
+              <span id="info-sys-badge" class="sys-badge"></span>
+              <span id="info-side-badge" class="side-badge hidden"></span>
+            </div>
+            <div class="info-header-actions">
+              <button type="button" id="btn-bookmark" class="star-btn" aria-pressed="false" title="Bookmark structure" aria-label="Bookmark structure">&#9734;</button>
+              <button type="button" id="btn-close-info" class="close-btn" title="Clear selection (Esc)" aria-label="Clear selection">&times;</button>
+            </div>
+          </div>
+          <h2 id="info-name" class="info-name"></h2>
+          <div id="info-latin-row" class="info-latin-row"></div>
+          <div class="info-meta-row">
+            <span class="fma-label">FMA ID: <code id="info-fma" class="fma-link-text"></code></span>
+            <button type="button" id="btn-copy-fma" class="mini-btn">Copy</button>
+            <span id="info-stats" class="info-stats"></span>
+          </div>
+          <div class="info-actions">
+            <button type="button" id="btn-focus-cam" class="action-btn">Focus camera</button>
+            <button type="button" id="btn-isolate" class="action-btn" aria-pressed="false" title="Isolate structure (I)">Isolate</button>
+            <button type="button" id="btn-hide-sel" class="action-btn" title="Hide structure (H)">Hide</button>
+          </div>
+          <div class="info-notes-wrap">
+            <div class="notes-header-row">
+              <button type="button" id="btn-toggle-notes" class="notes-expander-btn" aria-expanded="false" aria-controls="info-notes-body">
+                <span class="caret" aria-hidden="true">&#9662;</span>
+                <span>Notes</span>
+              </button>
+              <span id="notes-saved-status" class="notes-status"></span>
+            </div>
+            <div id="info-notes-body" class="info-notes-body hidden">
+              <textarea id="info-notes" rows="2" aria-label="Study notes" placeholder="Add personal study notes for this structure..."></textarea>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="viewport-toolbar viewport-toolbar-bottom" role="region" aria-label="Cross-section clipping controls">
+        <label class="clip-enable-label">
+          <input type="checkbox" id="clip-enable">
+          <span>Cross-section</span>
+        </label>
+        <div class="btn-group clip-axis-group" role="radiogroup" aria-label="Clipping plane">
+          <button type="button" class="vp-btn active" data-clip-axis="axial" aria-pressed="true">Axial</button>
+          <button type="button" class="vp-btn" data-clip-axis="sagittal" aria-pressed="false">Sagittal</button>
+          <button type="button" class="vp-btn" data-clip-axis="coronal" aria-pressed="false">Coronal</button>
+        </div>
+        <input type="range" id="clip-slider" min="0" max="100" value="50" aria-label="Cross-section slice position">
+        <button type="button" class="vp-btn" id="btn-clip-flip" aria-pressed="false" title="Flip clipping side">Flip</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- MODALS -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="modal-title">Modal</h2>
+        <button type="button" id="btn-close-modal" class="close-btn" aria-label="Close dialog">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <input type="file" id="import-json-input" accept=".json,application/json" class="hidden">
+
+  <script src="app.js"></script><script src="dissect.js"></script>
+</body>
+</html>
