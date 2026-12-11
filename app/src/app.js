@@ -294,12 +294,16 @@
   // 5. Three.js Viewport, Lighting, Camera & Clipping
   // =========================================================================
   const THREE = LIB.THREE;
+  const isTouchDevice =
+    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
+    'ontouchstart' in window ||
+    (navigator.maxTouchPoints > 0);
   const renderer = new THREE.WebGLRenderer({
     canvas: dom.canvas,
-    antialias: true,
+    antialias: !isTouchDevice,
     powerPreference: 'high-performance',
   });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isTouchDevice ? 1.25 : 1.5));
   if ('SRGBColorSpace' in THREE) {
     renderer.outputColorSpace = THREE.SRGBColorSpace;
   }
@@ -350,15 +354,101 @@
   const clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
   const raycaster = new THREE.Raycaster();
   const pointerNdc = new THREE.Vector2();
+  const _focusSize = new THREE.Vector3();
+  const _focusDir = new THREE.Vector3();
+  const _focusEndPos = new THREE.Vector3();
+
+  // Incrementally maintained pickable structures & reusable raycast buffers
+  const pickableStructs = new Set();
+  let pickableStructList = [];
+  let pickableMeshList = [];
+  let pickablesDirty = true;
+  const _rayCandidates = [];
+  const _rayHits = [];
+
+  function setStructureMeshesVisible(s, visible) {
+    const vis = Boolean(visible);
+    if (s._meshesVisible !== vis) {
+      s._meshesVisible = vis;
+      for (let i = 0; i < s.meshes.length; i++) {
+        s.meshes[i].visible = vis;
+      }
+      if (vis) pickableStructs.add(s);
+      else pickableStructs.delete(s);
+      pickablesDirty = true;
+    }
+  }
+
+  function rebuildPickablesIfNeeded() {
+    if (!pickablesDirty) return;
+    pickableStructList = Array.from(pickableStructs);
+    pickableMeshList.length = 0;
+    for (let i = 0; i < pickableStructList.length; i++) {
+      const meshes = pickableStructList[i].meshes;
+      for (let j = 0; j < meshes.length; j++) {
+        if (meshes[j].visible) pickableMeshList.push(meshes[j]);
+      }
+    }
+    pickablesDirty = false;
+  }
+
+  function syncPickablesFromScene() {
+    pickableStructs.clear();
+    for (let i = 0; i < structures.length; i++) {
+      const s = structures[i];
+      let anyVis = false;
+      for (let j = 0; j < s.meshes.length; j++) {
+        if (s.meshes[j].visible) {
+          anyVis = true;
+          break;
+        }
+      }
+      s._meshesVisible = anyVis;
+      if (anyVis) pickableStructs.add(s);
+    }
+    pickablesDirty = true;
+    rebuildPickablesIfNeeded();
+  }
+
+  function getFilteredPickableMeshes(ray) {
+    rebuildPickablesIfNeeded();
+    _rayCandidates.length = 0;
+    for (let i = 0; i < pickableStructList.length; i++) {
+      const s = pickableStructList[i];
+      if (!s.box.isEmpty() && !ray.intersectsBox(s.box)) continue;
+      for (let j = 0; j < s.meshes.length; j++) {
+        const m = s.meshes[j];
+        if (m.visible) _rayCandidates.push(m);
+      }
+    }
+    return _rayCandidates;
+  }
 
   let renderDirty = true;
   let camTween = null;
   let modelReady = false;
+  let rafId = 0;
+  let controlsDragging = false;
+  let flashTimer = null;
+
+  function scheduleTick() {
+    if (!modelReady || rafId) return;
+    rafId = requestAnimationFrame(tick);
+  }
 
   function markDirty() {
     renderDirty = true;
+    scheduleTick();
   }
 
+  controls.addEventListener('start', () => {
+    controlsDragging = true;
+    markDirty();
+  });
+  controls.addEventListener('end', () => {
+    controlsDragging = false;
+    markDirty();
+  });
   controls.addEventListener('change', markDirty);
 
   function resizeViewport() {
@@ -433,18 +523,17 @@
 
   function focusCameraOnStructure(structure) {
     if (!structure || structure.box.isEmpty()) return;
-    const sSize = new THREE.Vector3();
-    structure.box.getSize(sSize);
-    const maxDim = Math.max(sSize.x, sSize.y, sSize.z, 0.05);
+    structure.box.getSize(_focusSize);
+    const maxDim = Math.max(_focusSize.x, _focusSize.y, _focusSize.z, 0.05);
     const fovRad = THREE.MathUtils.degToRad(camera.fov);
     const dist = Math.max(0.22, (maxDim / 2) / Math.tan(fovRad / 2) * 2.25);
 
-    const dir = new THREE.Vector3().subVectors(camera.position, controls.target);
-    if (dir.lengthSq() < 1e-6) dir.set(0.2, 0.1, 1);
-    dir.normalize();
+    _focusDir.subVectors(camera.position, controls.target);
+    if (_focusDir.lengthSq() < 1e-6) _focusDir.set(0.2, 0.1, 1);
+    _focusDir.normalize();
 
-    const endPos = structure.center.clone().addScaledVector(dir, dist);
-    tweenCamera(endPos, structure.center.clone(), 450);
+    _focusEndPos.copy(structure.center).addScaledVector(_focusDir, dist);
+    tweenCamera(_focusEndPos, structure.center, 450);
   }
 
   function updateClipPlane() {
@@ -482,14 +571,15 @@
     markDirty();
   }
 
-  // Render loop: updates camera/tween/flash and renders only when needed
+  // On-demand render loop: runs only while camera, tween, controls damping, or active hooks need frames
   const tickHooks = new Set();
 
   function tick(now) {
-    requestAnimationFrame(tick);
+    rafId = 0;
+    let keepGoing = false;
 
     for (const hook of tickHooks) {
-      hook(now);
+      if (hook(now) === true) keepGoing = true;
     }
 
     if (camTween) {
@@ -499,18 +589,22 @@
       camera.position.lerpVectors(camTween.startPos, camTween.endPos, eased);
       controls.target.lerpVectors(camTween.startTarget, camTween.endTarget, eased);
       if (u >= 1) camTween = null;
+      else keepGoing = true;
       renderDirty = true;
     }
 
-    if (state.mode !== 'dissect' && state.flash.structure && now >= state.flash.until) {
-      state.flash.structure = null;
-      applyVisualState();
+    const moved = controls.update();
+    if (moved || controlsDragging || controls.autoRotate) {
+      keepGoing = true;
     }
 
-    const moved = controls.update();
     if (moved || renderDirty || controls.autoRotate) {
       renderer.render(scene, camera);
       renderDirty = false;
+    }
+
+    if (keepGoing) {
+      scheduleTick();
     }
   }
 
@@ -527,13 +621,15 @@
   function createStructureMaterial(meta) {
     const cfg = SYSTEM_CONFIG[meta.sys] || SYSTEM_CONFIG.skeletal;
     const color = meta.sys === 'circulatory' ? getCirculatoryColor(meta.name) : cfg.color;
+    const opacity = cfg.defaultOpacity >= 0.99 ? 1.0 : cfg.defaultOpacity;
+    const isTransparent = opacity < 1.0;
     return new THREE.MeshStandardMaterial({
       color,
       roughness: cfg.roughness,
       metalness: cfg.metalness,
-      transparent: cfg.defaultOpacity < 0.99,
-      opacity: cfg.defaultOpacity,
-      depthWrite: cfg.defaultOpacity >= 0.99,
+      transparent: isTransparent,
+      opacity,
+      depthWrite: !isTransparent,
     });
   }
 
@@ -548,7 +644,8 @@
     const activeHighlight = quizHighlight || (state.mode === 'explore' ? state.selected : null);
     const dimOthers = Boolean(quizHighlight || (state.focusMode && activeHighlight && !state.isolated));
 
-    for (const s of structures) {
+    for (let i = 0; i < structures.length; i++) {
+      const s = structures[i];
       const sysCfg = state.systemState[s.sys] || { visible: true, opacity: 1 };
       let visible = false;
       let opacity = 0;
@@ -576,14 +673,14 @@
         visible = false;
       }
 
-      for (const mesh of s.meshes) {
-        mesh.visible = visible;
-      }
+      setStructureMeshesVisible(s, visible);
+      if (!visible) continue;
 
+      const finalOpacity = opacity >= 0.99 ? 1.0 : opacity;
       const mat = s.material;
-      mat.opacity = opacity;
-      const isTransparent = opacity < 0.99;
-      if (mat.transparent !== isTransparent) {
+      mat.opacity = finalOpacity;
+      const isTransparent = finalOpacity < 1.0;
+      if (mat.transparent !== isTransparent || mat.depthWrite !== !isTransparent) {
         mat.transparent = isTransparent;
         mat.depthWrite = !isTransparent;
         mat.needsUpdate = true;
@@ -595,7 +692,7 @@
       } else if (s === activeHighlight) {
         mat.emissive.setHex(0x38bdf8);
         mat.emissiveIntensity = 0.55;
-      } else {
+      } else if (mat.emissiveIntensity !== 0) {
         mat.emissive.setHex(0x000000);
         mat.emissiveIntensity = 0;
       }
@@ -605,12 +702,19 @@
   }
 
   function flashStructure(structure, isRight) {
+    clearTimeout(flashTimer);
     state.flash = {
       structure,
       color: isRight ? 0x22c55e : 0xef4444,
       until: performance.now() + 1500,
     };
     applyVisualState();
+    flashTimer = setTimeout(() => {
+      if (state.flash.structure && performance.now() >= state.flash.until) {
+        state.flash.structure = null;
+        if (state.mode !== 'dissect') applyVisualState();
+      }
+    }, 1520);
   }
 
   // =========================================================================
@@ -708,6 +812,17 @@
     controls.target.set(0, 0, 0);
     camera.position.set(defaultCamDist * 0.16, defaultCamDist * 0.08, defaultCamDist);
     controls.update();
+  }
+
+  function freezeSceneMatrices() {
+    scene.updateMatrixWorld(true);
+    scene.traverse((obj) => {
+      if (obj !== camera) {
+        obj.matrixAutoUpdate = false;
+        obj.updateMatrix();
+      }
+    });
+    scene.matrixWorldAutoUpdate = false;
   }
 
   function buildStructuresFromScene(gltfScene) {
@@ -1358,24 +1473,32 @@
   // =========================================================================
   // 11. Viewport Picking & Hover Tooltip
   // =========================================================================
-  function pickStructureAtClientPos(clientX, clientY) {
+  function pickStructureAtClientPos(clientX, clientY, filterFn) {
     const rect = dom.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
 
     pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    camera.updateMatrixWorld();
     raycaster.setFromCamera(pointerNdc, camera);
 
-    const hits = raycaster.intersectObject(modelPivot, true);
+    const candidates = getFilteredPickableMeshes(raycaster.ray);
+    _rayHits.length = 0;
+    raycaster.intersectObjects(candidates, false, _rayHits);
     let ghostFallback = null;
 
-    for (const hit of hits) {
+    for (let i = 0; i < _rayHits.length; i++) {
+      const hit = _rayHits[i];
       const obj = hit.object;
       if (!obj.visible) continue;
       if (state.clip.enabled && clipPlane.distanceToPoint(hit.point) < 0) continue;
 
       const s = obj.userData && obj.userData.structure;
       if (!s) continue;
+      if (filterFn) {
+        if (filterFn(s, hit)) return s;
+        continue;
+      }
       if (s.material.opacity <= 0.02) continue;
 
       // Let clicks pass through ghosted skin (<0.35 opacity) to hit underlying structures first
@@ -1976,7 +2099,10 @@
   // =========================================================================
   // 13. Modals: Export / Import JSON, Anki CSV, About
   // =========================================================================
-  function openModal(title, buildFn) {
+  let modalOnClose = null;
+
+  function openModal(title, buildFn, onClose) {
+    modalOnClose = typeof onClose === 'function' ? onClose : null;
     dom.modalTitle.textContent = title;
     dom.modalBody.innerHTML = '';
     buildFn(dom.modalBody);
@@ -1984,7 +2110,11 @@
   }
 
   function closeModal() {
+    if (dom.modalBackdrop.classList.contains('hidden')) return;
     dom.modalBackdrop.classList.add('hidden');
+    const cb = modalOnClose;
+    modalOnClose = null;
+    if (cb) cb();
   }
 
   function csvCell(value) {
@@ -2559,21 +2689,23 @@
    * Public AtlasAPI exposed for extension modules (such as dissect.js).
    * - isReady: boolean, true once GLB model & structures are initialized.
    * - onReady(cb): invokes cb(AtlasAPI) immediately if ready, else after model load.
-   * - THREE, scene, camera, renderer, controls, canvas, modelPivot, modelBox, modelSize,
+   * - THREE, scene, camera, renderer, controls, canvas, modelPivot, modelRoot, modelBox, modelSize,
    *   defaultCamDist, anatomicalLeftSign
    * - structures: Map<string, Structure> keyed by structure name.
    * - systemOrder, systemConfig
    * - render(): requests redraw on next frame.
    * - selectStructure(s, opts), setStructureState(s, {visible, opacity, highlight, highlightColor, emissiveIntensity})
-   * - flyTo(s), setCameraPreset(view), showToast(msg)
-   * - getPickables(): returns currently visible pickable THREE.Mesh array.
+   * - flyTo(s), tweenCamera(targetPos, targetLookAt, durationMs), setCameraPreset(view), showToast(msg)
+   * - getPickables(): returns incrementally cached visible pickable THREE.Mesh array.
+   * - syncPickables(): refreshes pickable cache after bulk mesh visibility changes.
+   * - pickStructureAt(clientX, clientY, filterFn): bbox-prefiltered raycast against visible structures.
    * - isClippingEnabled(), getClipPlane()
    * - storage: { load(key, fallback), save(key, value), prefix }
    * - getDisplayName(s, modeOverride), getNamesMode(), onNamesModeChange(cb)
    * - getMode(), setMode(mode), onModeChange(cb), onEscape(cb)
    * - getSystemsSnapshot(), restoreSystemsSnapshot(snap), setAllSystemsOpaque()
    * - isBookmarked(s), toggleBookmark(s)
-   * - openModal(title, buildFn), closeModal(), isModalOpen()
+   * - openModal(title, buildFn, onClose), closeModal(), isModalOpen()
    * - addTickHook(fn), removeTickHook(fn)
    */
   const AtlasAPI = {
@@ -2590,6 +2722,9 @@
     controls,
     canvas: dom.canvas,
     modelPivot,
+    get modelRoot() {
+      return modelPivot.children[0] || null;
+    },
     modelBox,
     modelSize,
     get defaultCamDist() {
@@ -2611,13 +2746,14 @@
       if (!s) return;
       if (typeof opts.visible === 'boolean') {
         s.visible = opts.visible;
-        for (const m of s.meshes) m.visible = opts.visible;
+        setStructureMeshesVisible(s, opts.visible);
       }
       const mat = s.material;
       if (typeof opts.opacity === 'number') {
-        mat.opacity = opts.opacity;
-        const isTransparent = opts.opacity < 0.99;
-        if (mat.transparent !== isTransparent) {
+        const clampedOp = opts.opacity >= 0.99 ? 1.0 : Math.max(0, opts.opacity);
+        mat.opacity = clampedOp;
+        const isTransparent = clampedOp < 1.0;
+        if (mat.transparent !== isTransparent || mat.depthWrite !== !isTransparent) {
           mat.transparent = isTransparent;
           mat.depthWrite = !isTransparent;
           mat.needsUpdate = true;
@@ -2635,6 +2771,9 @@
     flyTo(s) {
       focusCameraOnStructure(s);
     },
+    tweenCamera(targetPos, targetLookAt, durationMs = 420) {
+      tweenCamera(targetPos, targetLookAt, durationMs);
+    },
     setCameraPreset(view) {
       setCameraPreset(view);
     },
@@ -2647,14 +2786,14 @@
       save: saveStorage,
     },
     getPickables() {
-      const list = [];
-      for (const s of structures) {
-        if (!s.visible) continue;
-        for (const m of s.meshes) {
-          if (m.visible) list.push(m);
-        }
-      }
-      return list;
+      rebuildPickablesIfNeeded();
+      return pickableMeshList;
+    },
+    syncPickables() {
+      syncPickablesFromScene();
+    },
+    pickStructureAt(clientX, clientY, filterFn) {
+      return pickStructureAtClientPos(clientX, clientY, filterFn);
     },
     isClippingEnabled() {
       return state.clip.enabled;
@@ -2727,11 +2866,12 @@
         state.systemState[sys].visible = true;
         state.systemState[sys].opacity = 1.0;
       }
-      for (const s of structures) {
+      for (let i = 0; i < structures.length; i++) {
+        const s = structures[i];
         s.visible = true;
-        for (const m of s.meshes) m.visible = true;
+        setStructureMeshesVisible(s, true);
         s.material.opacity = 1.0;
-        if (s.material.transparent) {
+        if (s.material.transparent || !s.material.depthWrite) {
           s.material.transparent = false;
           s.material.depthWrite = true;
           s.material.needsUpdate = true;
@@ -2758,8 +2898,8 @@
       else renderTreeVisibleSlice(true);
       return state.bookmarks.has(s.key);
     },
-    openModal(title, buildFn) {
-      openModal(title, buildFn);
+    openModal(title, buildFn, onClose) {
+      openModal(title, buildFn, onClose);
     },
     closeModal() {
       closeModal();
@@ -2788,45 +2928,58 @@
     bindUIEvents();
     setSidebarCollapsed(isNarrowScreen());
     resizeViewport();
-    dom.loadingStatus.textContent = `Parsing 3D anatomy (${ANATOMY_META.length} parts)...`;
+    dom.loadingStatus.textContent = 'Unpacking model…';
 
-    // Yield one frame so the loading overlay renders before synchronous GLB parse
+    // Yield to paint "Unpacking model…" before synchronous buffer unpack & GLB parse
     requestAnimationFrame(() => {
-      try {
-        const buffer = getModelBuffer();
-        makeGLTFLoader().parse(
-          buffer,
-          '',
-          (gltf) => {
-            dom.loadingStatus.textContent = 'Building anatomical systems...';
-            buildStructuresFromScene(gltf.scene);
-            normalizeModelOrientation(gltf.scene);
-            renderSystemsPanel();
-            applyVisualState();
-            rebuildFlatTree();
-            updateClipPlane();
-            modelReady = true;
-            resizeViewport();
-            dom.loadingOverlay.classList.add('hidden');
-            AtlasAPI.isReady = true;
-            while (readyCallbacks.length > 0) {
-              const cb = readyCallbacks.shift();
-              try {
-                cb(AtlasAPI);
-              } catch (cbErr) {
-                console.error('AtlasAPI ready callback error:', cbErr);
-              }
+      setTimeout(() => {
+        try {
+          const buffer = getModelBuffer();
+          makeGLTFLoader().parse(
+            buffer,
+            '',
+            (gltf) => {
+              dom.loadingStatus.textContent = 'Building structures…';
+              requestAnimationFrame(() => {
+                setTimeout(() => {
+                  try {
+                    buildStructuresFromScene(gltf.scene);
+                    renderSystemsPanel();
+                    rebuildFlatTree();
+                    normalizeModelOrientation(gltf.scene);
+                    freezeSceneMatrices();
+                    applyVisualState();
+                    updateClipPlane();
+                    modelReady = true;
+                    resizeViewport();
+                    dom.loadingStatus.textContent = 'Ready';
+                    AtlasAPI.isReady = true;
+                    while (readyCallbacks.length > 0) {
+                      const cb = readyCallbacks.shift();
+                      try {
+                        cb(AtlasAPI);
+                      } catch (cbErr) {
+                        console.error('AtlasAPI ready callback error:', cbErr);
+                      }
+                    }
+                    requestAnimationFrame(() => {
+                      dom.loadingOverlay.classList.add('hidden');
+                      markDirty();
+                    });
+                  } catch (buildErr) {
+                    dom.loadingStatus.textContent = 'Build error: ' + (buildErr && buildErr.message ? buildErr.message : String(buildErr));
+                  }
+                }, 0);
+              });
+            },
+            (err) => {
+              dom.loadingStatus.textContent = 'Failed to load model: ' + (err && err.message ? err.message : String(err));
             }
-            markDirty();
-            requestAnimationFrame(tick);
-          },
-          (err) => {
-            dom.loadingStatus.textContent = 'Failed to load model: ' + (err && err.message ? err.message : String(err));
-          }
-        );
-      } catch (err) {
-        dom.loadingStatus.textContent = 'Initialization error: ' + (err && err.message ? err.message : String(err));
-      }
+          );
+        } catch (err) {
+          dom.loadingStatus.textContent = 'Initialization error: ' + (err && err.message ? err.message : String(err));
+        }
+      }, 0);
     });
   }
 

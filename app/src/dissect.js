@@ -4,34 +4,46 @@
   if (!window.AtlasAPI) return;
 
   // =========================================================================
-  // Constants & Persistence Keys
+  // Constants
   // =========================================================================
-  const FREE_PROBES = 5;
-  const PROBE_PENALTY = 15;
+  const EXPOSURE_WIN_RATIO = 0.6;
+  const DAMAGE_DIST_METERS = 0.08; // ~8 cm around target bounding box
+  const BASE_SCORE = 1000;
   const REMOVAL_PENALTY = 10;
-  const DAMAGE_PENALTY = 100;
   const PEEL_PENALTY = 60;
   const RESTORE_PENALTY = 15;
-  const HINT_PENALTY = 50;
-  const DAMAGE_DIST_METERS = 0.08; // ~8 cm around target bounding box
-  const EXPOSURE_WIN_RATIO = 0.6;
-  const BASE_SCORE = 1000;
+  const DAMAGE_PENALTY = 100;
+  const TARGET_CUT_PENALTY = 100;
   const IDENTIFY_BONUS = 200;
-  const REMOVE_ANIM_MS = 250;
-  const HINT_PULSE_MS = 3000;
-  const ID_RENDER_SIZE = 256;
+  const HINT_COSTS = { easy: 25, medium: 50, hard: 75 };
 
-  const VIEW_DEFS = [
-    { key: 'front', label: 'Front', dir: [0, 0, 1], up: [0, 1, 0] },
-    { key: 'back', label: 'Back', dir: [0, 0, -1], up: [0, 1, 0] },
-    { key: 'left', label: 'Left', dir: [1, 0, 0], up: [0, 1, 0] }, // multiplied by anatomicalLeftSign
-    { key: 'right', label: 'Right', dir: [-1, 0, 0], up: [0, 1, 0] },
-    { key: 'top', label: 'Top', dir: [0, 1, 0], up: [0, 0, -1] },
-    { key: 'bottom', label: 'Bottom', dir: [0, -1, 0], up: [0, 0, 1] },
+  const REMOVE_ANIM_MS = 220;
+  const FADE_IN_MS = 150;
+  const HINT_PULSE_MS = 3200;
+  const NOOP = () => {};
+
+  // ANATOMY_OCC views in GLB's original coordinates:
+  // 0: front (+Z), 1: back (-Z), 2: left-side (-X), 3: right-side (+X), 4: top (+Y), 5: bottom (-Y)
+  const GLB_VIEW_DIRS = [
+    [0, 0, 1],
+    [0, 0, -1],
+    [-1, 0, 0],
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+  ];
+
+  const OBSCURE_NAME_RE = /\b(tributary|branch|branches|set of|segment|subdivision|decussation|mesoappendix|intermediate tendon)\b/i;
+  const EASY_PREF_SYS = new Set(['skeletal', 'muscular', 'digestive', 'respiratory', 'renal']);
+
+  const TIER_DEFS = [
+    { id: 'easy', label: 'Easy', parLabel: 'Par 1–3', desc: 'Superficial muscles, bones & organs' },
+    { id: 'medium', label: 'Medium', parLabel: 'Par 4–6', desc: 'Mid-depth vessels, nerves & viscera' },
+    { id: 'hard', label: 'Hard', parLabel: 'Par 7+', desc: 'Deep neurovascular & thoracic parts' },
   ];
 
   // =========================================================================
-  // State & Initialization
+  // Initialization inside AtlasAPI.onReady
   // =========================================================================
   window.AtlasAPI.onReady((api) => {
     const THREE = api.THREE;
@@ -48,84 +60,305 @@
       hud: document.getElementById('dissect-hud'),
       tray: document.getElementById('dissect-tray'),
       flash: document.getElementById('dissect-flash'),
+      bottomBar: document.getElementById('dissect-bottom-bar'),
+      targetLabel: document.getElementById('dissect-target-label'),
+      hoverChip: document.getElementById('dissect-hover-chip'),
     };
 
-    if (!dom.pane || !dom.hud || !dom.tray) return;
+    if (!dom.pane || !dom.hud || !dom.tray || !dom.bottomBar) return;
 
     const allStructures = Array.from(api.structures.values());
     const savedPrefs = api.storage.load(DISSECT_KEYS.prefs, {});
     const initialSystems = Array.isArray(savedPrefs.systems) && savedPrefs.systems.length
-      ? savedPrefs.systems.filter((s) => api.systemConfig[s])
+      ? savedPrefs.systems.filter((s) => api.systemConfig[s] && s !== 'integumentary')
       : api.systemOrder.filter((s) => s !== 'integumentary');
 
+    // =======================================================================
+    // Precomputed Occlusion Data (ANATOMY_OCC) & Reverse Index
+    // =======================================================================
+    const hasOcc = typeof ANATOMY_OCC !== 'undefined' && ANATOMY_OCC && Array.isArray(ANATOMY_OCC.names) && Array.isArray(ANATOMY_OCC.structs);
+    const occNames = hasOcc ? ANATOMY_OCC.names : [];
+    const occStructs = hasOcc ? ANATOMY_OCC.structs : [];
+    const N = occNames.length;
+
+    const nameToId = new Map();
+    const idToStruct = new Array(N);
+    const structToId = new Map();
+
+    for (let i = 0; i < N; i++) {
+      const nm = occNames[i];
+      nameToId.set(nm, i);
+      const s = api.structures.get(nm) || null;
+      idToStruct[i] = s;
+      if (s) structToId.set(s, i);
+    }
+
+    let indexBuilt = false;
+    let dependentsOf = null;
+    let renderableFlags = new Uint8Array(N);
+    let eligibleTargets = [];
+
+    // Precompute bounding-box sizes once for target filtering
+    const _tmpSize = new THREE.Vector3();
+    for (let i = 0; i < allStructures.length; i++) {
+      const s = allStructures[i];
+      if (s.box && !s.box.isEmpty()) {
+        s.box.getSize(_tmpSize);
+        s.dissectSize = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z);
+      } else {
+        s.dissectSize = 0;
+      }
+    }
+
+    function ensureOccIndex() {
+      if (indexBuilt) return;
+      indexBuilt = true;
+
+      dependentsOf = Array.from({ length: N }, () => []);
+      const seenBlockers = new Set();
+      const eligible = [];
+
+      for (let i = 0; i < N; i++) {
+        const entry = occStructs[i];
+        if (!entry || !entry.v) continue;
+
+        seenBlockers.clear();
+        for (let v = 0; v < entry.v.length; v++) {
+          const rows = entry.v[v];
+          if (!rows) continue;
+          for (let r = 0; r < rows.length; r++) {
+            const row = rows[r];
+            for (let k = 0; k < row.length; k++) {
+              seenBlockers.add(row[k]);
+            }
+          }
+        }
+        for (const b of seenBlockers) {
+          if (b >= 0 && b < N && b !== i) {
+            dependentsOf[b].push(i);
+          }
+        }
+
+        const s = idToStruct[i];
+        if (!s || s.sys === 'integumentary') continue;
+        if (entry.par == null || entry.par < 1) continue;
+        if (OBSCURE_NAME_RE.test(s.name)) continue;
+        if (s.dissectSize < 0.022) continue;
+
+        s.dissectId = i;
+        s.dissectPar = entry.par;
+        s.dissectBv = typeof entry.bv === 'number' ? entry.bv : 0;
+        if (entry.par <= 3) s.dissectTier = 'easy';
+        else if (entry.par <= 6) s.dissectTier = 'medium';
+        else s.dissectTier = 'hard';
+        eligible.push(s);
+      }
+
+      eligible.sort((a, b) => a.name.localeCompare(b.name));
+      eligibleTargets = eligible;
+    }
+
+    // =======================================================================
+    // Core Pure Functions on ANATOMY_OCC
+    // =======================================================================
+    function exposure(structId, removedSet) {
+      const entry = occStructs[structId];
+      if (!entry || !entry.v) return 0;
+      let best = 0;
+      const views = entry.v;
+      for (let v = 0; v < views.length; v++) {
+        const rows = views[v];
+        if (!rows || rows.length === 0) continue;
+        let visibleRows = 0;
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r];
+          let clear = true;
+          for (let k = 0; k < row.length; k++) {
+            if (!removedSet.has(row[k])) {
+              clear = false;
+              break;
+            }
+          }
+          if (clear) visibleRows++;
+        }
+        const ratio = visibleRows / rows.length;
+        if (ratio > best) best = ratio;
+      }
+      return best;
+    }
+
+    function isRenderable(structId, removedSet) {
+      const entry = occStructs[structId];
+      if (!entry || !entry.v) return false;
+      const views = entry.v;
+      for (let v = 0; v < views.length; v++) {
+        const rows = views[v];
+        if (!rows || rows.length === 0) continue;
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r];
+          let clear = true;
+          for (let k = 0; k < row.length; k++) {
+            if (!removedSet.has(row[k])) {
+              clear = false;
+              break;
+            }
+          }
+          if (clear) return true;
+        }
+      }
+      return false;
+    }
+
+    function blockers(targetId, removedSet) {
+      const entry = occStructs[targetId];
+      if (!entry || !entry.v) return [];
+      const bv = typeof entry.bv === 'number' && entry.v[entry.bv] && entry.v[entry.bv].length
+        ? entry.bv
+        : entry.v.findIndex((rows) => rows && rows.length > 0);
+      if (bv < 0) return [];
+      const rows = entry.v[bv];
+      if (!rows || rows.length === 0) return [];
+
+      const needed = Math.ceil(EXPOSURE_WIN_RATIO * rows.length);
+      let alreadyVisible = 0;
+      const pending = [];
+
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        const rem = [];
+        for (let k = 0; k < row.length; k++) {
+          const bid = row[k];
+          if (!removedSet.has(bid)) rem.push(bid);
+        }
+        if (rem.length === 0) {
+          alreadyVisible++;
+        } else {
+          pending.push(rem);
+        }
+      }
+
+      const needMore = needed - alreadyVisible;
+      if (needMore <= 0) return [];
+
+      pending.sort((a, b) => a.length - b.length);
+      const cheapest = pending.slice(0, needMore);
+
+      const unlockCounts = new Map();
+      const totalCounts = new Map();
+      for (let i = 0; i < cheapest.length; i++) {
+        const rem = cheapest[i];
+        for (let k = 0; k < rem.length; k++) {
+          const bid = rem[k];
+          unlockCounts.set(bid, (unlockCounts.get(bid) || 0) + 1);
+        }
+      }
+      for (let i = 0; i < pending.length; i++) {
+        const rem = pending[i];
+        for (let k = 0; k < rem.length; k++) {
+          const bid = rem[k];
+          if (unlockCounts.has(bid)) {
+            totalCounts.set(bid, (totalCounts.get(bid) || 0) + 1);
+          }
+        }
+      }
+
+      return Array.from(unlockCounts.keys()).sort((a, b) => {
+        const d1 = (unlockCounts.get(b) || 0) - (unlockCounts.get(a) || 0);
+        if (d1 !== 0) return d1;
+        return (totalCounts.get(b) || 0) - (totalCounts.get(a) || 0);
+      });
+    }
+
+    // =======================================================================
+    // State
+    // =======================================================================
     const state = {
       active: false,
       savedExploreSnapshot: null,
-      playMode: savedPrefs.playMode === 'sandbox' ? 'sandbox' : 'mission', // 'mission' | 'sandbox'
+      playMode: savedPrefs.playMode === 'sandbox' ? 'sandbox' : 'cases', // 'cases' | 'sandbox'
       tier: savedPrefs.tier === 'medium' || savedPrefs.tier === 'hard' ? savedPrefs.tier : 'easy',
       scopeSystems: new Set(initialSystems.length ? initialSystems : ['skeletal', 'muscular']),
-      tool: 'scalpel', // 'scalpel' | 'peel' | 'probe' | 'none'
+      filtersOpen: false,
+      showHowTo: !savedPrefs.seenHowTo,
+      tutorialDone: Boolean(savedPrefs.tutorialDone),
+
+      tool: 'remove', // 'remove' | 'probe'
+      showBlockers: false,
       trayCollapsed: typeof window !== 'undefined' && window.innerWidth < 900,
 
-      // Depth precomputation
-      depthComputed: false,
-      depthComputing: false,
-      depthProgress: 0,
-      eligibleTargets: [],
-
-      // Active run state
-      missionActive: false,
-      missionStatus: 'idle', // 'idle' | 'playing' | 'won' | 'failed'
+      // Active run
+      runActive: false,
+      missionStatus: 'idle', // 'idle' | 'playing' | 'pausedCut' | 'won'
       target: null,
-      refAreas: null,
+      targetId: -1,
+      targetPar: 1,
+      targetBv: 0,
       exposureRatio: 0,
-      bestViewKey: 'front',
+
       removedStack: [],
-      removedSet: new Set(),
-      removingAnims: new Map(), // structure -> { startTime, deltas: Map<mesh, Vector3> }
+      removedIdSet: new Set(),
+      removingAnims: new Map(), // struct -> { startTime, deltas }
+      fadingInAnims: new Map(), // struct -> { startTime }
+      blockerStructs: new Set(),
+
       penaltyTotal: 0,
       removalsCount: 0,
       damageCount: 0,
-      probesUsed: 0,
-      peelUses: 0,
       hintUses: 0,
-      probeText: '',
       elapsedBeforePauseMs: 0,
       runStartMs: 0,
       timerHandle: null,
-      exposureDebounceHandle: null,
 
-      // Highlight / Hint FX
-      probeHighlight: { structure: null, until: 0 },
-      hintGroup: null,
-      hintMat: null,
+      // Ghost & Hint FX
+      ghostGroup: null,
+      ghostMat: null,
+      hintStruct: null,
       hintUntil: 0,
+      lastPulseRenderMs: 0,
       flashHandle: null,
 
-      // Career & Study persistence
+      // Hover / Long-press chip
+      hoverStruct: null,
+      hoveredNow: null,
+
+      // Career & Study persistence (same keys as round 2)
       bests: api.storage.load(DISSECT_KEYS.bests, {}),
       xp: Number(api.storage.load(DISSECT_KEYS.xp, 0)) || 0,
       studied: api.storage.load(DISSECT_KEYS.studied, []),
     };
 
-    // Offscreen ID render resources (allocated lazily)
-    let idRT = null;
-    let idCam = null;
-    let idPixelBuf = null;
-    let targetIdMat = null;
-    const blackColor = new THREE.Color(0x000000);
-    const raycaster = new THREE.Raycaster();
-    const pointerNdc = new THREE.Vector2();
+    // Scratch math objects (reused to avoid per-frame allocations)
+    const _projVec = new THREE.Vector3();
+    const _dirVec = new THREE.Vector3();
+    const _camSize = new THREE.Vector3();
+    const _camEndPos = new THREE.Vector3();
+    const _outwardVec = new THREE.Vector3();
+    const _worldEndVec = new THREE.Vector3();
+    const _p0 = new THREE.Vector3();
+    const _p1 = new THREE.Vector3();
+    const _finishedRemove = [];
+    const _finishedFade = [];
 
     // =======================================================================
-    // Helpers: Storage, Formatting, Math & Seeding
+    // Helpers
     // =======================================================================
     function savePrefs() {
       api.storage.save(DISSECT_KEYS.prefs, {
         playMode: state.playMode,
         tier: state.tier,
         systems: Array.from(state.scopeSystems),
+        seenHowTo: !state.showHowTo,
+        tutorialDone: state.tutorialDone,
       });
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function formatTime(totalSeconds) {
@@ -143,11 +376,20 @@
       return ms / 1000;
     }
 
-    function computeScore() {
+    function computeTimeBonus(elapsedSec) {
+      return Math.max(0, Math.round((90 - elapsedSec) * 2));
+    }
+
+    function computeScore(includeTimeBonus = false) {
       if (state.playMode === 'sandbox') return 0;
-      const elapsedSec = getElapsedSeconds();
-      const timePenalty = Math.max(0, Math.floor(elapsedSec) - 60);
-      return Math.max(0, BASE_SCORE - state.penaltyTotal - timePenalty);
+      const bonus = includeTimeBonus ? computeTimeBonus(getElapsedSeconds()) : 0;
+      return Math.max(0, BASE_SCORE - state.penaltyTotal + bonus);
+    }
+
+    function computeStars(removals, par) {
+      if (removals <= par) return 3;
+      if (removals <= par + 2) return 2;
+      return 1;
     }
 
     function getLevelInfo(xp) {
@@ -180,9 +422,12 @@
       return `${y}-${m}-${day}`;
     }
 
+    function getHintCost() {
+      return HINT_COSTS[state.tier] || 25;
+    }
+
     function triggerDamageFlash() {
       dom.flash.classList.remove('hidden');
-      // Force reflow so rapid flashes retrigger cleanly
       void dom.flash.offsetWidth;
       dom.flash.classList.add('active');
       clearTimeout(state.flashHandle);
@@ -199,363 +444,97 @@
     function updateCanvasCursor() {
       const c = api.canvas;
       c.classList.remove('cursor-scalpel', 'cursor-peel', 'cursor-probe');
-      if (!state.active) return;
-      if (state.tool === 'scalpel') c.classList.add('cursor-scalpel');
-      else if (state.tool === 'peel') c.classList.add('cursor-peel');
+      if (!state.active || !state.runActive) return;
+      if (state.tool === 'remove') c.classList.add('cursor-scalpel');
       else if (state.tool === 'probe') c.classList.add('cursor-probe');
     }
 
     function setTool(nextTool) {
       state.tool = nextTool;
       updateCanvasCursor();
-      renderHud();
+      renderBottomBar();
+    }
+
+    function getWorldViewDir(viewIdx, outVec) {
+      const raw = GLB_VIEW_DIRS[viewIdx] || GLB_VIEW_DIRS[0];
+      outVec.set(raw[0], raw[1], raw[2]);
+      const root = api.modelRoot;
+      if (root) {
+        outVec.applyQuaternion(root.quaternion);
+      }
+      outVec.normalize();
+      if (Math.abs(outVec.y) > 0.98) {
+        outVec.z += 0.04;
+        outVec.normalize();
+      }
+      return outVec;
+    }
+
+    function flyToBestView(target) {
+      if (!target || !target.box || target.box.isEmpty()) {
+        api.setCameraPreset('reset');
+        return;
+      }
+      const dir = getWorldViewDir(state.targetBv, _dirVec);
+      target.box.getSize(_camSize);
+      const maxDim = Math.max(_camSize.x, _camSize.y, _camSize.z, 0.06);
+      const fovRad = THREE.MathUtils.degToRad(api.camera.fov);
+      const dist = Math.min(
+        api.defaultCamDist * 0.95,
+        Math.max(0.45, (maxDim / 2) / Math.tan(fovRad / 2) * 3.1)
+      );
+      _camEndPos.copy(target.center).addScaledVector(dir, dist);
+      api.tweenCamera(_camEndPos, target.center, 460);
     }
 
     // =======================================================================
-    // Lazy Chunked Depth Precomputation
+    // Target Pool Selection
     // =======================================================================
-    function startDepthPrecompute() {
-      if (state.depthComputed || state.depthComputing) return;
-      state.depthComputing = true;
-      state.depthProgress = 0;
-      renderSidebarPane();
-
-      const validBoxes = allStructures.filter((s) => s.bbox && !s.bbox.isEmpty());
-      const leftSign = api.anatomicalLeftSign;
-      const total = allStructures.length;
-      let idx = 0;
-
-      function processChunk() {
-        const chunkEnd = Math.min(total, idx + 120);
-        for (; idx < chunkEnd; idx++) {
-          const s = allStructures[idx];
-          const box = s.bbox;
-          if (!box || box.isEmpty()) {
-            s.dissectSize = 0;
-            s.dissectFrontCounts = { front: 0, back: 0, left: 0, right: 0, top: 0, bottom: 0 };
-            s.dissectDepth = 0;
-            s.dissectBestView = 'front';
-            continue;
-          }
-
-          const sz = new THREE.Vector3();
-          box.getSize(sz);
-          s.dissectSize = Math.max(sz.x, sz.y, sz.z);
-
-          if (s.sys === 'integumentary') {
-            s.dissectFrontCounts = { front: 0, back: 0, left: 0, right: 0, top: 0, bottom: 0 };
-            s.dissectDepth = 0;
-            s.dissectBestView = 'front';
-            continue;
-          }
-
-          const cx = s.center.x;
-          const cy = s.center.y;
-          const cz = s.center.z;
-          let cFront = 0;
-          let cBack = 0;
-          let cPosX = 0;
-          let cNegX = 0;
-          let cTop = 0;
-          let cBottom = 0;
-
-          for (let j = 0; j < validBoxes.length; j++) {
-            const o = validBoxes[j];
-            if (o === s) continue;
-            const ob = o.bbox;
-            const inX = cx >= ob.min.x && cx <= ob.max.x;
-            const inY = cy >= ob.min.y && cy <= ob.max.y;
-            const inZ = cz >= ob.min.z && cz <= ob.max.z;
-
-            if (inX && inY) {
-              if (ob.max.z > cz) cFront++;
-              if (ob.min.z < cz) cBack++;
-            }
-            if (inY && inZ) {
-              if (ob.max.x > cx) cPosX++;
-              if (ob.min.x < cx) cNegX++;
-            }
-            if (inX && inZ) {
-              if (ob.max.y > cy) cTop++;
-              if (ob.min.y < cy) cBottom++;
-            }
-          }
-
-          const counts = {
-            front: cFront,
-            back: cBack,
-            left: leftSign > 0 ? cPosX : cNegX,
-            right: leftSign > 0 ? cNegX : cPosX,
-            top: cTop,
-            bottom: cBottom,
-          };
-
-          let minD = Infinity;
-          let bestV = 'front';
-          for (const v of VIEW_DEFS) {
-            if (counts[v.key] < minD) {
-              minD = counts[v.key];
-              bestV = v.key;
-            }
-          }
-          s.dissectFrontCounts = counts;
-          s.dissectDepth = minD;
-          s.dissectBestView = bestV;
-        }
-
-        state.depthProgress = Math.round((idx / Math.max(1, total)) * 100);
-        if (idx < total) {
-          renderSidebarPane();
-          requestAnimationFrame(processChunk);
-        } else {
-          finalizeDepthTiers();
-          state.depthComputing = false;
-          state.depthComputed = true;
-          state.depthProgress = 100;
-          renderSidebarPane();
-          if (state.active && !state.missionActive && state.playMode === 'mission') {
-            startDailyOrRandomPrompt();
-          }
-        }
-      }
-
-      requestAnimationFrame(processChunk);
-    }
-
-    function finalizeDepthTiers() {
-      // Exclude integumentary skin & microscopic fragments from mission targets;
-      // prefer structures with depth >= 1 so every mission requires dissection.
-      const eligible = [];
-      for (const s of allStructures) {
-        if (s.sys === 'integumentary') continue;
-        // Skip obscure sub-parts: hard to find and hard to learn as a mission target.
-        if (/\b(tributary|branch|branches|set of|segment|subdivision|decussation|mesoappendix|intermediate tendon)\b/i.test(s.name)) continue;
-        if (!s.bbox || s.bbox.isEmpty() || s.dissectSize < 0.022 || s.dissectDepth < 1) continue;
-        eligible.push(s);
-      }
-
-      // Ensure every non-skin system has fallback targets if none met primary criteria
-      for (const sys of api.systemOrder) {
-        if (sys === 'integumentary') continue;
-        if (!eligible.some((s) => s.sys === sys)) {
-          for (const s of allStructures) {
-            if (s.sys === sys && s.bbox && !s.bbox.isEmpty() && s.dissectSize >= 0.008) {
-              eligible.push(s);
-            }
-          }
-        }
-      }
-
-      const sortedDepths = eligible.map((s) => s.dissectDepth).sort((a, b) => a - b);
-      const q33 = sortedDepths.length ? sortedDepths[Math.floor(sortedDepths.length * 0.33)] : 2;
-      const q67 = sortedDepths.length ? sortedDepths[Math.floor(sortedDepths.length * 0.67)] : 5;
-
-      for (const s of eligible) {
-        if (s.dissectDepth <= q33) s.dissectTier = 'easy';
-        else if (s.dissectDepth <= q67) s.dissectTier = 'medium';
-        else s.dissectTier = 'hard';
-      }
-
-      eligible.sort((a, b) => a.name.localeCompare(b.name));
-      state.eligibleTargets = eligible;
-    }
-
-    function getMissionPool(tierOverride) {
+    function getPool(tierOverride) {
+      ensureOccIndex();
       const tier = tierOverride || state.tier;
-      return state.eligibleTargets.filter(
+      return eligibleTargets.filter(
         (s) => state.scopeSystems.has(s.sys) && s.dissectTier === tier
       );
     }
 
-    // =======================================================================
-    // ID-Render Exposure Test (256px WebGLRenderTarget)
-    // =======================================================================
-    function ensureIdRenderResources() {
-      if (idRT) return;
-      idRT = new THREE.WebGLRenderTarget(ID_RENDER_SIZE, ID_RENDER_SIZE, {
-        minFilter: THREE.NearestFilter,
-        magFilter: THREE.NearestFilter,
-        format: THREE.RGBAFormat,
-        type: THREE.UnsignedByteType,
-        depthBuffer: true,
-        stencilBuffer: false,
-      });
-      idCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.05, 6.0);
-      idPixelBuf = new Uint8Array(ID_RENDER_SIZE * ID_RENDER_SIZE * 4);
-      targetIdMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
+    function pickTutorialTarget() {
+      ensureOccIndex();
+      const biceps = eligibleTargets.find(
+        (s) => s.sys === 'muscular' && /biceps brachii/i.test(s.name) && s.dissectPar <= 4
+      ) || eligibleTargets.find((s) => /biceps brachii/i.test(s.name));
+      if (biceps) return biceps;
 
-      // Cache one shared flat ID material per structure (channels kept <= 200/255)
-      for (let i = 0; i < allStructures.length; i++) {
-        const s = allStructures[i];
-        const idNum = i + 1;
-        const r = (idNum % 200) + 1;
-        const g = (Math.floor(idNum / 200) % 200) + 1;
-        const b = 1;
-        const color = new THREE.Color();
-        if ('LinearSRGBColorSpace' in THREE) {
-          color.setRGB(r / 255, g / 255, b / 255, THREE.LinearSRGBColorSpace);
-        } else {
-          color.setRGB(r / 255, g / 255, b / 255);
-        }
-        s.dissectIdMat = new THREE.MeshBasicMaterial({ color, toneMapped: false });
-      }
+      const easyMuscles = eligibleTargets
+        .filter((s) => s.sys === 'muscular' && s.dissectTier === 'easy')
+        .sort((a, b) => a.dissectPar - b.dissectPar);
+      if (easyMuscles.length > 0) return easyMuscles[0];
+      return eligibleTargets[0] || null;
     }
 
-    function frameIdCameraForTarget(target, viewDef) {
-      const sz = new THREE.Vector3();
-      target.bbox.getSize(sz);
-      const half = Math.max(sz.x, sz.y, sz.z, 0.04) * 0.72;
-      idCam.left = -half;
-      idCam.right = half;
-      idCam.top = half;
-      idCam.bottom = -half;
-      idCam.near = 0.05;
-      idCam.far = 6.0;
-      idCam.updateProjectionMatrix();
+    function pickWeightedRandomTarget(pool) {
+      const candidates = pool.length > 1 && state.target
+        ? pool.filter((s) => s !== state.target)
+        : pool;
+      if (candidates.length === 0) return null;
 
-      const dx = viewDef.key === 'left' || viewDef.key === 'right'
-        ? viewDef.dir[0] * api.anatomicalLeftSign
-        : viewDef.dir[0];
-      const dir = new THREE.Vector3(dx, viewDef.dir[1], viewDef.dir[2]);
-      idCam.position.copy(target.center).addScaledVector(dir, 2.5);
-      idCam.up.set(viewDef.up[0], viewDef.up[1], viewDef.up[2]);
-      idCam.lookAt(target.center);
-      idCam.updateMatrixWorld(true);
-    }
-
-    function countWhitePixels(buf) {
-      let count = 0;
-      for (let i = 0; i < buf.length; i += 4) {
-        if (buf[i] >= 245 && buf[i + 1] >= 245 && buf[i + 2] >= 245) {
-          count++;
+      if (state.tier === 'easy') {
+        const preferred = candidates.filter((s) => Boolean(s.la) || EASY_PREF_SYS.has(s.sys));
+        if (preferred.length > 0 && Math.random() < 0.85) {
+          return preferred[Math.floor(Math.random() * preferred.length)];
         }
       }
-      return count;
-    }
-
-    function renderTargetExposureViews(target, onlyTargetAlone) {
-      ensureIdRenderResources();
-      const renderer = api.renderer;
-      const scene = api.scene;
-
-      const oldRT = renderer.getRenderTarget();
-      const oldTM = renderer.toneMapping;
-      const oldClip = renderer.clippingPlanes;
-      const oldBg = scene.background;
-      const oldClearColor = renderer.getClearColor(new THREE.Color());
-      const oldClearAlpha = renderer.getClearAlpha();
-      const oldHintVis = state.hintGroup ? state.hintGroup.visible : false;
-
-      const changedMaterials = [];
-      const tempHidden = [];
-      const tempShown = [];
-      const counts = new Array(VIEW_DEFS.length).fill(0);
-
-      try {
-        renderer.toneMapping = THREE.NoToneMapping;
-        renderer.clippingPlanes = [];
-        scene.background = blackColor;
-        renderer.setClearColor(blackColor, 1);
-        renderer.setRenderTarget(idRT);
-        if (state.hintGroup) state.hintGroup.visible = false;
-
-        if (onlyTargetAlone) {
-          for (const s of allStructures) {
-            if (s === target) {
-              for (const m of s.meshes) {
-                if (!m.visible) {
-                  m.visible = true;
-                  tempShown.push(m);
-                }
-                changedMaterials.push({ m, prev: m.material });
-                m.material = targetIdMat;
-              }
-            } else {
-              for (const m of s.meshes) {
-                if (m.visible) {
-                  m.visible = false;
-                  tempHidden.push(m);
-                }
-              }
-            }
-          }
-        } else {
-          for (const s of allStructures) {
-            if (!s.visible) continue;
-            const idMat = s === target ? targetIdMat : s.dissectIdMat;
-            for (const m of s.meshes) {
-              if (!m.visible) continue;
-              changedMaterials.push({ m, prev: m.material });
-              m.material = idMat;
-            }
-          }
-        }
-
-        for (let v = 0; v < VIEW_DEFS.length; v++) {
-          frameIdCameraForTarget(target, VIEW_DEFS[v]);
-          renderer.clear();
-          renderer.render(scene, idCam);
-          renderer.readRenderTargetPixels(idRT, 0, 0, ID_RENDER_SIZE, ID_RENDER_SIZE, idPixelBuf);
-          counts[v] = countWhitePixels(idPixelBuf);
-        }
-      } finally {
-        for (const item of changedMaterials) item.m.material = item.prev;
-        for (const m of tempHidden) m.visible = true;
-        for (const m of tempShown) m.visible = false;
-        if (state.hintGroup) state.hintGroup.visible = oldHintVis;
-        renderer.setRenderTarget(oldRT);
-        renderer.toneMapping = oldTM;
-        renderer.clippingPlanes = oldClip;
-        scene.background = oldBg;
-        renderer.setClearColor(oldClearColor, oldClearAlpha);
-      }
-
-      return counts;
-    }
-
-    function scheduleExposureCheck() {
-      if (!state.active || state.playMode !== 'mission' || state.missionStatus !== 'playing' || !state.target) {
-        return;
-      }
-      clearTimeout(state.exposureDebounceHandle);
-      state.exposureDebounceHandle = setTimeout(() => {
-        evaluateExposureNow();
-      }, 90);
-    }
-
-    function evaluateExposureNow() {
-      if (!state.active || state.playMode !== 'mission' || state.missionStatus !== 'playing' || !state.target || !state.refAreas) {
-        return;
-      }
-      const visCounts = renderTargetExposureViews(state.target, false);
-      let bestRatio = 0;
-      let bestViewKey = VIEW_DEFS[0].key;
-
-      for (let v = 0; v < VIEW_DEFS.length; v++) {
-        const ref = state.refAreas[v];
-        if (ref <= 0) continue;
-        const ratio = Math.min(1, visCounts[v] / ref);
-        if (ratio > bestRatio) {
-          bestRatio = ratio;
-          bestViewKey = VIEW_DEFS[v].key;
-        }
-      }
-
-      state.exposureRatio = bestRatio;
-      state.bestViewKey = bestViewKey;
-      renderHud();
-
-      if (bestRatio >= EXPOSURE_WIN_RATIO && state.removalsCount > 0) {
-        handleMissionSuccess();
-      }
+      return candidates[Math.floor(Math.random() * candidates.length)];
     }
 
     // =======================================================================
-    // Mesh Reset, Animations & Visual Helpers
+    // Culling, Fade-in, Fly-away, Blocker Tinting & Target Ghost
     // =======================================================================
     function cacheOriginalMeshPositions() {
-      for (const s of allStructures) {
-        for (const m of s.meshes) {
+      for (let i = 0; i < allStructures.length; i++) {
+        const meshes = allStructures[i].meshes;
+        for (let j = 0; j < meshes.length; j++) {
+          const m = meshes[j];
           if (!m.userData.dissectOrigPos) {
             m.userData.dissectOrigPos = m.position.clone();
           }
@@ -563,129 +542,335 @@
       }
     }
 
-    function resetAllBodyStructures() {
+    function setMeshMatrixLive(s, live) {
+      for (let i = 0; i < s.meshes.length; i++) {
+        const m = s.meshes[i];
+        m.matrixAutoUpdate = live;
+        if (!live) {
+          m.updateMatrix();
+          m.updateMatrixWorld(false);
+        }
+      }
+    }
+
+    function resetStructureTransformAndMat(s, visible) {
+      s.visible = visible;
+      for (let i = 0; i < s.meshes.length; i++) {
+        const m = s.meshes[i];
+        if (m.userData.dissectOrigPos) {
+          m.position.copy(m.userData.dissectOrigPos);
+        }
+        m.visible = visible;
+        m.matrixAutoUpdate = false;
+        m.updateMatrix();
+        m.updateMatrixWorld(false);
+      }
+      s.material.opacity = 1.0;
+      if (s.material.transparent || !s.material.depthWrite) {
+        s.material.transparent = false;
+        s.material.depthWrite = true;
+        s.material.needsUpdate = true;
+      }
+      s.material.emissive.setHex(0x000000);
+      s.material.emissiveIntensity = 0;
+    }
+
+    function applyInitialCullState() {
+      ensureOccIndex();
       cacheOriginalMeshPositions();
       state.removingAnims.clear();
-      state.removedStack = [];
-      state.removedSet.clear();
+      state.fadingInAnims.clear();
+      renderableFlags.fill(0);
 
-      for (const s of allStructures) {
-        for (const m of s.meshes) {
-          if (m.userData.dissectOrigPos) {
-            m.position.copy(m.userData.dissectOrigPos);
-          }
-          m.visible = true;
-        }
-        s.visible = true;
-        s.material.opacity = 1.0;
-        if (s.material.transparent) {
-          s.material.transparent = false;
-          s.material.depthWrite = true;
-          s.material.needsUpdate = true;
-        }
-        s.material.emissive.setHex(0x000000);
-        s.material.emissiveIntensity = 0;
+      for (let i = 0; i < N; i++) {
+        const s = idToStruct[i];
+        if (!s) continue;
+        const removed = state.removedIdSet.has(i);
+        const rend = !removed && isRenderable(i, state.removedIdSet);
+        renderableFlags[i] = rend ? 1 : 0;
+        resetStructureTransformAndMat(s, rend);
       }
-      api.setAllSystemsOpaque();
-      renderTray();
+
+      // Hide any structure missing from ANATOMY_OCC
+      for (let i = 0; i < allStructures.length; i++) {
+        const s = allStructures[i];
+        if (!structToId.has(s)) {
+          resetStructureTransformAndMat(s, false);
+        }
+      }
+
+      api.syncPickables();
+      refreshBlockerHighlights();
+      api.render();
     }
 
-    function applyDissectVisibilityState() {
-      cacheOriginalMeshPositions();
-      for (const s of allStructures) {
-        const vis = !state.removedSet.has(s);
-        s.visible = vis;
-        for (const m of s.meshes) {
-          if (m.userData.dissectOrigPos) {
-            m.position.copy(m.userData.dissectOrigPos);
+    function updateDependentsOnRemove(removedId) {
+      const deps = dependentsOf ? dependentsOf[removedId] : null;
+      if (!deps) return;
+      const now = performance.now();
+      let pickablesChanged = false;
+
+      for (let k = 0; k < deps.length; k++) {
+        const depId = deps[k];
+        if (state.removedIdSet.has(depId) || renderableFlags[depId]) continue;
+        if (isRenderable(depId, state.removedIdSet)) {
+          renderableFlags[depId] = 1;
+          const depStruct = idToStruct[depId];
+          if (depStruct) {
+            startFadeIn(depStruct, now);
+            pickablesChanged = true;
           }
-          m.visible = vis;
         }
-        s.material.opacity = 1.0;
-        if (s.material.transparent) {
-          s.material.transparent = false;
-          s.material.depthWrite = true;
-          s.material.needsUpdate = true;
+      }
+
+      if (pickablesChanged) api.syncPickables();
+    }
+
+    function updateDependentsOnRestore(restoredId) {
+      const restoredStruct = idToStruct[restoredId];
+      let pickablesChanged = false;
+
+      if (restoredStruct) {
+        state.removingAnims.delete(restoredStruct);
+        const rend = isRenderable(restoredId, state.removedIdSet);
+        renderableFlags[restoredId] = rend ? 1 : 0;
+        resetStructureTransformAndMat(restoredStruct, rend);
+        pickablesChanged = true;
+      }
+
+      const deps = dependentsOf ? dependentsOf[restoredId] : null;
+      if (deps) {
+        for (let k = 0; k < deps.length; k++) {
+          const depId = deps[k];
+          if (state.removedIdSet.has(depId) || !renderableFlags[depId]) continue;
+          if (!isRenderable(depId, state.removedIdSet)) {
+            renderableFlags[depId] = 0;
+            const depStruct = idToStruct[depId];
+            if (depStruct) {
+              state.fadingInAnims.delete(depStruct);
+              resetStructureTransformAndMat(depStruct, false);
+              pickablesChanged = true;
+            }
+          }
         }
-        s.material.emissive.setHex(0x000000);
-        s.material.emissiveIntensity = 0;
+      }
+
+      if (pickablesChanged) api.syncPickables();
+    }
+
+    function startFadeIn(s, now) {
+      if (state.removingAnims.has(s)) return;
+      s.visible = true;
+      for (let i = 0; i < s.meshes.length; i++) {
+        const m = s.meshes[i];
+        if (m.userData.dissectOrigPos) m.position.copy(m.userData.dissectOrigPos);
+        m.visible = true;
+      }
+      s.material.opacity = 0.02;
+      if (!s.material.transparent || s.material.depthWrite) {
+        s.material.transparent = true;
+        s.material.depthWrite = false;
+        s.material.needsUpdate = true;
+      }
+      state.fadingInAnims.set(s, { startTime: now });
+      api.render();
+    }
+
+    function refreshBlockerHighlights() {
+      // Clear previous blocker tints
+      for (const s of state.blockerStructs) {
+        if (s !== state.hintStruct && s.material.emissiveIntensity !== 0) {
+          s.material.emissive.setHex(0x000000);
+          s.material.emissiveIntensity = 0;
+        }
+      }
+      state.blockerStructs.clear();
+
+      if (
+        !state.active ||
+        state.playMode !== 'cases' ||
+        !state.showBlockers ||
+        state.targetId < 0 ||
+        state.missionStatus !== 'playing'
+      ) {
+        api.render();
+        return;
+      }
+
+      const blockerIds = blockers(state.targetId, state.removedIdSet);
+      for (let i = 0; i < blockerIds.length; i++) {
+        const bid = blockerIds[i];
+        const bs = idToStruct[bid];
+        if (!bs || state.removedIdSet.has(bid)) continue;
+        state.blockerStructs.add(bs);
+        if (bs !== state.hintStruct) {
+          bs.material.emissive.setHex(0xfacc15);
+          bs.material.emissiveIntensity = 0.55;
+        }
       }
       api.render();
-      renderTray();
     }
 
-    function clearHintOverlay() {
-      state.hintUntil = 0;
-      if (state.hintGroup) {
-        api.scene.remove(state.hintGroup);
-        state.hintGroup = null;
+    function clearGhostOverlay() {
+      if (state.ghostGroup) {
+        api.scene.remove(state.ghostGroup);
+        state.ghostGroup = null;
       }
-      if (state.hintMat) {
-        state.hintMat.dispose();
-        state.hintMat = null;
+      if (state.ghostMat) {
+        state.ghostMat.dispose();
+        state.ghostMat = null;
       }
+      if (dom.targetLabel) dom.targetLabel.classList.add('hidden');
     }
 
-    function activateHintPulse() {
-      if (state.playMode !== 'mission' || state.missionStatus !== 'playing' || !state.target) return;
-      clearHintOverlay();
-
-      state.hintUses += 1;
-      state.penaltyTotal += HINT_PENALTY;
-      api.showToast(`Hint: target X-ray pulse for 3s (−${HINT_PENALTY})`);
+    function createTargetGhost(target) {
+      clearGhostOverlay();
+      if (!target) return;
 
       const group = new THREE.Group();
       const mat = new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
-        wireframe: true,
+        color: 0x22d3ee,
         transparent: true,
-        opacity: 0.75,
+        opacity: 0.36,
         depthTest: false,
         depthWrite: false,
+        blending: THREE.AdditiveBlending,
       });
 
       api.modelPivot.updateMatrixWorld(true);
-      for (const origMesh of state.target.meshes) {
+      for (let i = 0; i < target.meshes.length; i++) {
+        const origMesh = target.meshes[i];
         const xm = new THREE.Mesh(origMesh.geometry, mat);
         xm.matrixAutoUpdate = false;
         xm.matrix.copy(origMesh.matrixWorld);
-        xm.renderOrder = 999;
+        xm.renderOrder = 998;
         xm.frustumCulled = false;
+        xm.raycast = NOOP;
         group.add(xm);
       }
+      group.matrixAutoUpdate = false;
+      group.updateMatrix();
+      group.updateMatrixWorld(true);
 
       api.scene.add(group);
-      state.hintGroup = group;
-      state.hintMat = mat;
-      state.hintUntil = performance.now() + HINT_PULSE_MS;
+      state.ghostGroup = group;
+      state.ghostMat = mat;
+      updateTargetLabel();
+      api.render();
+    }
+
+    function updateTargetLabel() {
+      if (!dom.targetLabel) return;
+      if (!state.active || state.playMode !== 'cases' || !state.target || !state.runActive) {
+        dom.targetLabel.classList.add('hidden');
+        return;
+      }
+      const rect = api.canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        dom.targetLabel.classList.add('hidden');
+        return;
+      }
+
+      api.camera.updateMatrixWorld();
+      _projVec.copy(state.target.center).project(api.camera);
+      if (_projVec.z > 1 || _projVec.z < -1) {
+        dom.targetLabel.classList.add('hidden');
+        return;
+      }
+
+      const x = (_projVec.x * 0.5 + 0.5) * rect.width;
+      const y = (-_projVec.y * 0.5 + 0.5) * rect.height;
+      if (x < -40 || x > rect.width + 40 || y < -30 || y > rect.height + 30) {
+        dom.targetLabel.classList.add('hidden');
+        return;
+      }
+
+      const clampedX = Math.max(36, Math.min(rect.width - 36, x));
+      const clampedY = Math.max(24, Math.min(rect.height - 24, y - 16));
+      dom.targetLabel.style.transform = `translate(${Math.round(clampedX)}px, ${Math.round(clampedY)}px) translate(-50%, -100%)`;
+      dom.targetLabel.classList.remove('hidden');
+    }
+
+    function clearHintHighlight() {
+      state.hintUntil = 0;
+      if (state.hintStruct) {
+        const hs = state.hintStruct;
+        state.hintStruct = null;
+        if (state.blockerStructs.has(hs)) {
+          hs.material.emissive.setHex(0xfacc15);
+          hs.material.emissiveIntensity = 0.55;
+        } else {
+          hs.material.emissive.setHex(0x000000);
+          hs.material.emissiveIntensity = 0;
+        }
+        api.render();
+      }
+    }
+
+    function activateHint() {
+      if (state.playMode !== 'cases' || state.missionStatus !== 'playing' || state.targetId < 0) return;
+      clearHintHighlight();
+
+      const ordered = blockers(state.targetId, state.removedIdSet);
+      let bestId = -1;
+      for (let i = 0; i < ordered.length; i++) {
+        const bid = ordered[i];
+        if (!state.removedIdSet.has(bid) && renderableFlags[bid]) {
+          bestId = bid;
+          break;
+        }
+      }
+      if (bestId < 0 && ordered.length > 0) bestId = ordered[0];
+
+      const bestStruct = bestId >= 0 ? idToStruct[bestId] : null;
+      const cost = getHintCost();
+      state.hintUses += 1;
+      state.penaltyTotal += cost;
+
+      if (bestStruct) {
+        state.hintStruct = bestStruct;
+        state.hintUntil = performance.now() + HINT_PULSE_MS;
+        bestStruct.material.emissive.setHex(0xfde047);
+        bestStruct.material.emissiveIntensity = 0.9;
+        api.showToast(`Hint: Remove ${api.getDisplayName(bestStruct)} (−${cost})`);
+      } else {
+        flyToBestView(state.target);
+        api.showToast(`Hint: Re-centred on target view (−${cost})`);
+      }
+
       api.render();
       renderHud();
     }
 
     function startRemoveAnimation(structure) {
-      if (state.removedSet.has(structure) || state.removingAnims.has(structure)) return;
+      if (state.removingAnims.has(structure)) return;
       cacheOriginalMeshPositions();
+      state.fadingInAnims.delete(structure);
 
-      const outwardWorld = structure.center.clone();
-      if (outwardWorld.lengthSq() < 1e-5) {
-        outwardWorld.copy(api.camera.position).sub(api.controls.target);
+      _outwardVec.copy(structure.center);
+      if (_outwardVec.lengthSq() < 1e-5) {
+        _outwardVec.copy(api.camera.position).sub(api.controls.target);
       }
-      if (outwardWorld.lengthSq() < 1e-5) outwardWorld.set(0, 0, 1);
-      outwardWorld.normalize();
+      if (_outwardVec.lengthSq() < 1e-5) _outwardVec.set(0, 0, 1);
+      _outwardVec.normalize();
 
-      const worldEnd = structure.center.clone().addScaledVector(outwardWorld, 0.14);
+      _worldEndVec.copy(structure.center).addScaledVector(_outwardVec, 0.14);
       const deltas = new Map();
 
-      for (const mesh of structure.meshes) {
+      for (let i = 0; i < structure.meshes.length; i++) {
+        const mesh = structure.meshes[i];
         if (mesh.parent) {
-          const p0 = mesh.parent.worldToLocal(structure.center.clone());
-          const p1 = mesh.parent.worldToLocal(worldEnd.clone());
-          deltas.set(mesh, p1.sub(p0));
+          _p0.copy(structure.center);
+          _p1.copy(_worldEndVec);
+          mesh.parent.worldToLocal(_p0);
+          mesh.parent.worldToLocal(_p1);
+          deltas.set(mesh, _p1.clone().sub(_p0));
         } else {
-          deltas.set(mesh, outwardWorld.clone().multiplyScalar(0.14));
+          deltas.set(mesh, _outwardVec.clone().multiplyScalar(0.14));
         }
       }
 
+      setMeshMatrixLive(structure, true);
       structure.material.transparent = true;
       structure.material.depthWrite = false;
       structure.material.needsUpdate = true;
@@ -699,249 +884,293 @@
 
     function finalizeRemoval(structure) {
       state.removingAnims.delete(structure);
-      for (const mesh of structure.meshes) {
-        if (mesh.userData.dissectOrigPos) {
-          mesh.position.copy(mesh.userData.dissectOrigPos);
-        }
-        mesh.visible = false;
-      }
-      structure.visible = false;
-      structure.material.opacity = 1.0;
-      if (structure.material.transparent) {
-        structure.material.transparent = false;
-        structure.material.depthWrite = true;
-        structure.material.needsUpdate = true;
-      }
-      if (!state.removedSet.has(structure)) {
-        state.removedSet.add(structure);
-        state.removedStack.push(structure);
-      }
+      resetStructureTransformAndMat(structure, false);
+      api.syncPickables();
       api.render();
+    }
+
+    function commitStructureRemoval(structure) {
+      const id = structToId.get(structure);
+      if (id == null || state.removedIdSet.has(id)) return;
+
+      if (state.hintStruct === structure) clearHintHighlight();
+
+      state.removedIdSet.add(id);
+      renderableFlags[id] = 0;
+      state.removedStack.push(structure);
+
+      startRemoveAnimation(structure);
+      updateDependentsOnRemove(id);
+      refreshBlockerHighlights();
       renderTray();
-      scheduleExposureCheck();
     }
 
     function onTick(now) {
-      if (!state.active) return;
+      if (!state.active) return false;
+      let needsMore = false;
 
-      // Update removal fly-away + fade animations
+      // 1. Fly-away removal animations
       if (state.removingAnims.size > 0) {
-        const finished = [];
+        _finishedRemove.length = 0;
         for (const [s, anim] of state.removingAnims.entries()) {
           const u = Math.min(1, (now - anim.startTime) / REMOVE_ANIM_MS);
           const eased = 1 - Math.pow(1 - u, 3);
-          for (const mesh of s.meshes) {
+          for (let i = 0; i < s.meshes.length; i++) {
+            const mesh = s.meshes[i];
             const orig = mesh.userData.dissectOrigPos;
             const delta = anim.deltas.get(mesh);
             if (orig && delta) {
               mesh.position.copy(orig).addScaledVector(delta, eased);
+              mesh.updateMatrixWorld(false);
             }
           }
           s.material.opacity = Math.max(0, 1 - eased);
-          if (u >= 1) finished.push(s);
+          if (u >= 1) _finishedRemove.push(s);
         }
-        for (const s of finished) {
-          finalizeRemoval(s);
+        for (let i = 0; i < _finishedRemove.length; i++) {
+          finalizeRemoval(_finishedRemove[i]);
         }
         api.render();
+        if (state.removingAnims.size > 0) needsMore = true;
       }
 
-      // Update Probe temporary highlight
-      if (state.probeHighlight.structure && now >= state.probeHighlight.until) {
-        const prev = state.probeHighlight.structure;
-        state.probeHighlight.structure = null;
-        if (!state.removedSet.has(prev)) {
-          api.setStructureState(prev, { highlight: false });
+      // 2. Newly exposed structures fade in (150ms)
+      if (state.fadingInAnims.size > 0) {
+        _finishedFade.length = 0;
+        for (const [s, anim] of state.fadingInAnims.entries()) {
+          const u = Math.min(1, (now - anim.startTime) / FADE_IN_MS);
+          const op = Math.max(0.02, u);
+          s.material.opacity = op;
+          if (u >= 1) _finishedFade.push(s);
         }
+        for (let i = 0; i < _finishedFade.length; i++) {
+          const s = _finishedFade[i];
+          state.fadingInAnims.delete(s);
+          s.material.opacity = 1.0;
+          if (s.material.transparent || !s.material.depthWrite) {
+            s.material.transparent = false;
+            s.material.depthWrite = true;
+            s.material.needsUpdate = true;
+          }
+        }
+        api.render();
+        if (state.fadingInAnims.size > 0) needsMore = true;
       }
 
-      // Update Hint X-ray pulse
-      if (state.hintGroup && state.hintMat) {
+      // 3. Hint structure pulse
+      if (state.hintStruct) {
         if (now >= state.hintUntil) {
-          clearHintOverlay();
-          api.render();
+          clearHintHighlight();
         } else {
           const remaining = state.hintUntil - now;
-          const pulse = 0.35 + 0.5 * (0.5 + 0.5 * Math.sin(remaining * 0.015));
-          state.hintMat.opacity = pulse;
+          state.hintStruct.material.emissiveIntensity = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(remaining * 0.015));
           api.render();
+          needsMore = true;
         }
       }
+
+      // 4. Target cyan x-ray ghost pulse & label follow
+      if (state.ghostGroup && state.ghostMat && state.missionStatus === 'playing') {
+        updateTargetLabel();
+        if (now - state.lastPulseRenderMs >= 33) {
+          state.lastPulseRenderMs = now;
+          state.ghostMat.opacity = 0.22 + 0.24 * (0.5 + 0.5 * Math.sin(now * 0.0045));
+          api.render();
+        }
+        needsMore = true;
+      }
+
+      return needsMore;
     }
 
     // =======================================================================
-    // Dissection Tools: Scalpel, Layer Peel, Probe, Restore
+    // Actions: Remove, Peel Layer, Probe, Undo
     // =======================================================================
     function pickFrontStructure(clientX, clientY) {
-      const rect = api.canvas.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
-
-      pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-      pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(pointerNdc, api.camera);
-
-      const hits = raycaster.intersectObjects(api.getPickables(), false);
-      const clipping = api.isClippingEnabled();
-      const clipPlane = api.getClipPlane();
-
-      for (const hit of hits) {
-        const obj = hit.object;
-        if (!obj.visible) continue;
-        if (clipping && clipPlane.distanceToPoint(hit.point) < 0) continue;
-        const s = obj.userData && obj.userData.structure;
-        if (!s || !s.visible || state.removedSet.has(s) || state.removingAnims.has(s)) continue;
-        return s;
-      }
-      return null;
+      return api.pickStructureAt(clientX, clientY, (s) => {
+        if (!s.visible || state.removingAnims.has(s)) return false;
+        const id = structToId.get(s);
+        return id != null && !state.removedIdSet.has(id);
+      });
     }
 
-    function handleScalpelClick(hit) {
-      if (!hit) return;
+    function showHoverChip(s) {
+      if (!dom.hoverChip) return;
+      if (!s || !state.active || !state.runActive) {
+        state.hoverStruct = null;
+        dom.hoverChip.classList.add('hidden');
+        return;
+      }
+      if (state.hoverStruct === s && !dom.hoverChip.classList.contains('hidden')) return;
+      state.hoverStruct = s;
+      const sysLabel = api.systemConfig[s.sys] ? api.systemConfig[s.sys].label : s.sys;
+      const tag = s === state.target ? ' · TARGET' : '';
+      dom.hoverChip.innerHTML = `<strong>${escapeHtml(api.getDisplayName(s))}</strong> <span>${escapeHtml(sysLabel + tag)}</span>`;
+      dom.hoverChip.classList.remove('hidden');
+    }
 
-      if (state.playMode === 'mission' && hit === state.target) {
-        handleMissionFailed(hit);
+    function hideHoverChip() {
+      state.hoverStruct = null;
+      if (dom.hoverChip) dom.hoverChip.classList.add('hidden');
+    }
+
+    function evaluateTargetExposure() {
+      if (state.playMode !== 'cases' || state.missionStatus !== 'playing' || state.targetId < 0) return;
+      const ratio = exposure(state.targetId, state.removedIdSet);
+      state.exposureRatio = ratio;
+      renderHud();
+      if (ratio >= EXPOSURE_WIN_RATIO) {
+        handleCaseSuccess();
+      }
+    }
+
+    function handleRemoveClick(hit) {
+      if (!hit) return;
+      hideHoverChip();
+
+      if (state.playMode === 'cases' && hit === state.target) {
+        offerTargetCutUndo(hit);
         return;
       }
 
-      let damaged = false;
+      let toastMsg = '';
       if (
-        state.playMode === 'mission' &&
+        state.playMode === 'cases' &&
         state.target &&
         (hit.sys === 'nervous' || hit.sys === 'circulatory') &&
-        bboxDistance(hit.bbox, state.target.bbox) <= DAMAGE_DIST_METERS
+        bboxDistance(hit.box, state.target.box) <= DAMAGE_DIST_METERS
       ) {
-        damaged = true;
         state.damageCount += 1;
         state.penaltyTotal += DAMAGE_PENALTY;
         triggerDamageFlash();
-        api.showToast(`Damaged neighbouring structure: ${api.getDisplayName(hit)} (−${DAMAGE_PENALTY})`);
-      } else if (state.playMode === 'mission') {
+        toastMsg = `Damaged ${api.getDisplayName(hit)} (−${DAMAGE_PENALTY})`;
+      } else if (state.playMode === 'cases') {
         state.penaltyTotal += REMOVAL_PENALTY;
-      }
-
-      if (!damaged && state.playMode === 'sandbox') {
-        api.showToast(`Removed ${api.getDisplayName(hit)}`);
+        toastMsg = `${api.getDisplayName(hit)} (−${REMOVAL_PENALTY})`;
+      } else {
+        toastMsg = `Removed ${api.getDisplayName(hit)}`;
       }
 
       state.removalsCount += 1;
-      startRemoveAnimation(hit);
+      commitStructureRemoval(hit);
+      api.showToast(toastMsg);
       renderHud();
+      renderBottomBar();
+      evaluateTargetExposure();
     }
 
-    /**
-     * Layer Peel bulk shortcut (Tool 2):
-     * Defines 5 outer-to-inner anatomical layers using system + precomputed depth:
-     *   0. Skin (integumentary)
-     *   1. Superficial Muscle (muscular, minDepth <= 2)
-     *   2. Deep Muscle (muscular, minDepth > 2)
-     *   3. Outer Skeleton & Viscera (skeletal/respiratory/digestive/endocrine/renal/reproductive, minDepth <= 4)
-     *   4. Remaining Deep Structures (excluding target; and in mission mode, excluding nervous/circulatory)
-     */
-    function handleLayerPeelClick() {
-      const isAvail = (s) =>
-        s.visible &&
-        !state.removedSet.has(s) &&
-        !state.removingAnims.has(s) &&
-        s !== state.target;
+    function handlePeelLayer() {
+      if (!state.runActive) return;
+      if (state.playMode === 'cases' && state.missionStatus !== 'playing') return;
 
-      const layers = [
-        {
-          label: 'Skin',
-          match: (s) => isAvail(s) && s.sys === 'integumentary',
-        },
-        {
-          label: 'Superficial Muscle',
-          match: (s) => isAvail(s) && s.sys === 'muscular' && s.dissectDepth <= 2,
-        },
-        {
-          label: 'Deep Muscle',
-          match: (s) => isAvail(s) && s.sys === 'muscular' && s.dissectDepth > 2,
-        },
-        {
-          label: 'Outer Skeleton & Viscera',
-          match: (s) =>
-            isAvail(s) &&
-            s.sys !== 'nervous' &&
-            s.sys !== 'circulatory' &&
-            s.sys !== 'muscular' &&
-            s.sys !== 'integumentary' &&
-            s.dissectDepth <= 4,
-        },
-        {
-          label: 'Remaining Outer Structures',
-          match: (s) =>
-            isAvail(s) &&
-            (state.playMode === 'sandbox' || (s.sys !== 'nervous' && s.sys !== 'circulatory')),
-        },
+      // Pick the outermost visible system layer among currently renderable structures
+      const layerOrder = [
+        'integumentary',
+        'muscular',
+        'skeletal',
+        'respiratory',
+        'digestive',
+        'endocrine',
+        'renal',
+        'reproductive',
+        'circulatory',
+        'nervous',
       ];
 
-      let chosenLayer = null;
+      let chosenSys = null;
       let toRemove = [];
-      for (const layer of layers) {
-        const list = allStructures.filter(layer.match);
-        if (list.length > 0) {
-          chosenLayer = layer;
-          toRemove = list;
+      for (let li = 0; li < layerOrder.length; li++) {
+        const sys = layerOrder[li];
+        if (state.playMode === 'cases' && (sys === 'nervous' || sys === 'circulatory')) {
+          continue;
+        }
+        const matches = [];
+        for (let i = 0; i < N; i++) {
+          if (!renderableFlags[i] || state.removedIdSet.has(i)) continue;
+          const s = idToStruct[i];
+          if (!s || s === state.target || s.sys !== sys) continue;
+          matches.push(s);
+        }
+        if (matches.length > 0) {
+          chosenSys = sys;
+          toRemove = matches;
           break;
         }
       }
 
-      if (!chosenLayer || toRemove.length === 0) {
-        api.showToast('No outer layers left to peel.');
-        return;
+      if (toRemove.length === 0) {
+        // Fallback: any non-target renderable structures
+        for (let i = 0; i < N; i++) {
+          if (!renderableFlags[i] || state.removedIdSet.has(i)) continue;
+          const s = idToStruct[i];
+          if (!s || s === state.target) continue;
+          toRemove.push(s);
+        }
+        if (toRemove.length === 0) {
+          api.showToast('No outer layers left to peel.');
+          return;
+        }
       }
 
-      if (state.playMode === 'mission') {
-        state.peelUses += 1;
-        state.penaltyTotal += PEEL_PENALTY;
-        state.removalsCount += toRemove.length;
-        api.showToast(`Layer Peel: ${chosenLayer.label} (${toRemove.length} removed, −${PEEL_PENALTY})`);
-      } else {
-        api.showToast(`Layer Peel: ${chosenLayer.label} (${toRemove.length} removed)`);
-      }
+      const sysLabel = chosenSys && api.systemConfig[chosenSys] ? api.systemConfig[chosenSys].label : 'Outer layer';
+      const now = performance.now();
+      const affectedDeps = new Set();
 
-      api.modelPivot.updateMatrixWorld(true);
-      for (const s of toRemove) {
+      for (let i = 0; i < toRemove.length; i++) {
+        const s = toRemove[i];
+        const id = structToId.get(s);
+        if (id == null) continue;
+        if (state.hintStruct === s) clearHintHighlight();
+        state.removedIdSet.add(id);
+        renderableFlags[id] = 0;
+        state.removedStack.push(s);
         startRemoveAnimation(s);
+        const deps = dependentsOf ? dependentsOf[id] : null;
+        if (deps) {
+          for (let k = 0; k < deps.length; k++) affectedDeps.add(deps[k]);
+        }
       }
+
+      for (const depId of affectedDeps) {
+        if (state.removedIdSet.has(depId) || renderableFlags[depId]) continue;
+        if (isRenderable(depId, state.removedIdSet)) {
+          renderableFlags[depId] = 1;
+          const depStruct = idToStruct[depId];
+          if (depStruct) startFadeIn(depStruct, now);
+        }
+      }
+
+      api.syncPickables();
+      refreshBlockerHighlights();
+
+      if (state.playMode === 'cases') {
+        state.peelUses = (state.peelUses || 0) + 1;
+        state.removalsCount += toRemove.length;
+        state.penaltyTotal += PEEL_PENALTY;
+        api.showToast(`Peeled ${sysLabel} (${toRemove.length}) −${PEEL_PENALTY}`);
+      } else {
+        api.showToast(`Peeled ${sysLabel} (${toRemove.length})`);
+      }
+
+      renderTray();
       renderHud();
+      renderBottomBar();
+      evaluateTargetExposure();
     }
 
     function handleProbeClick(hit) {
       if (!hit) return;
-
-      if (state.probeHighlight.structure && !state.removedSet.has(state.probeHighlight.structure)) {
-        api.setStructureState(state.probeHighlight.structure, { highlight: false });
-      }
-      state.probeHighlight = { structure: hit, until: performance.now() + 1200 };
-      api.setStructureState(hit, { highlight: true, highlightColor: 0x38bdf8, emissiveIntensity: 0.7 });
-
-      const name = api.getDisplayName(hit);
       const sysLabel = api.systemConfig[hit.sys] ? api.systemConfig[hit.sys].label : hit.sys;
-      state.probesUsed += 1;
-
-      if (state.playMode === 'mission') {
-        if (state.probesUsed > FREE_PROBES) {
-          state.penaltyTotal += PROBE_PENALTY;
-          state.probeText = `${name} (${sysLabel}) [−${PROBE_PENALTY}]`;
-          api.showToast(`Probe: ${name} (−${PROBE_PENALTY})`);
-        } else {
-          const left = FREE_PROBES - state.probesUsed;
-          state.probeText = `${name} (${sysLabel})`;
-          api.showToast(`Probe (${left} free left): ${name}`);
-        }
-      } else {
-        state.probeText = `${name} (${sysLabel})`;
-        api.showToast(`Probe: ${name}`);
-      }
-      renderHud();
+      const name = api.getDisplayName(hit);
+      showHoverChip(hit);
+      api.showToast(`${name} (${sysLabel})`);
     }
 
     function restoreStructure(targetStruct) {
       let s = targetStruct;
       if (!s) {
         if (state.removedStack.length === 0) {
-          api.showToast('Tray is empty.');
+          api.showToast('Nothing to undo.');
           return;
         }
         s = state.removedStack.pop();
@@ -949,40 +1178,33 @@
         const idx = state.removedStack.lastIndexOf(s);
         if (idx >= 0) state.removedStack.splice(idx, 1);
       }
-
       if (!s) return;
-      state.removedSet.delete(s);
-      s.visible = true;
-      for (const m of s.meshes) {
-        if (m.userData.dissectOrigPos) {
-          m.position.copy(m.userData.dissectOrigPos);
-        }
-        m.visible = true;
-      }
-      s.material.opacity = 1.0;
-      if (s.material.transparent) {
-        s.material.transparent = false;
-        s.material.depthWrite = true;
-        s.material.needsUpdate = true;
-      }
-      s.material.emissive.setHex(0x000000);
-      s.material.emissiveIntensity = 0;
 
-      if (state.playMode === 'mission' && state.missionStatus === 'playing') {
+      const id = structToId.get(s);
+      if (id != null) {
+        state.removedIdSet.delete(id);
+        updateDependentsOnRestore(id);
+      }
+      refreshBlockerHighlights();
+
+      if (state.playMode === 'cases' && state.missionStatus === 'playing') {
         state.penaltyTotal += RESTORE_PENALTY;
-        api.showToast(`Restored ${api.getDisplayName(s)} (−${RESTORE_PENALTY})`);
+        api.showToast(`Undid ${api.getDisplayName(s)} (−${RESTORE_PENALTY})`);
       } else {
         api.showToast(`Restored ${api.getDisplayName(s)}`);
       }
 
       api.render();
       renderTray();
+      renderBottomBar();
+      if (state.playMode === 'cases' && state.targetId >= 0) {
+        state.exposureRatio = exposure(state.targetId, state.removedIdSet);
+      }
       renderHud();
-      scheduleExposureCheck();
     }
 
     // =======================================================================
-    // Mission Lifecycle, Scoring, Results Modal & Leaderboard
+    // Timer & Case Lifecycle
     // =======================================================================
     function stopTimer() {
       if (state.missionStatus === 'playing' && state.runStartMs > 0) {
@@ -998,152 +1220,225 @@
       state.runStartMs = performance.now();
       state.timerHandle = setInterval(() => {
         if (state.active && state.missionStatus === 'playing') {
-          updateHudTimerAndScore();
+          updateHudTimer();
         }
       }, 1000);
     }
 
-    function beginMission(target) {
+    function beginCase(target, opts = {}) {
       if (!target) {
-        api.showToast('No matching target in selected scope and tier.');
+        api.showToast('No matching target for selected difficulty and filters.');
         return;
       }
-      clearTimeout(state.exposureDebounceHandle);
-      clearHintOverlay();
+      ensureOccIndex();
+      clearHintHighlight();
+      clearGhostOverlay();
       stopTimer();
 
-      state.playMode = 'mission';
-      savePrefs();
-      state.missionActive = true;
+      const targetId = structToId.get(target);
+      if (targetId == null || !occStructs[targetId]) {
+        api.showToast('Target occlusion data unavailable.');
+        return;
+      }
+
+      state.playMode = 'cases';
+      state.runActive = true;
       state.missionStatus = 'playing';
       state.target = target;
-      state.exposureRatio = 0;
-      state.bestViewKey = target.dissectBestView || 'front';
+      state.targetId = targetId;
+      state.targetPar = occStructs[targetId].par || 1;
+      state.targetBv = typeof occStructs[targetId].bv === 'number' ? occStructs[targetId].bv : 0;
+      state.removedIdSet.clear();
+      state.removedStack = [];
       state.penaltyTotal = 0;
       state.removalsCount = 0;
       state.damageCount = 0;
-      state.probesUsed = 0;
-      state.peelUses = 0;
       state.hintUses = 0;
-      state.probeText = '';
       state.elapsedBeforePauseMs = 0;
-      if (state.tool === 'none') state.tool = 'scalpel';
+      state.tool = 'remove';
+      state.showBlockers = Boolean(opts.isTutorial);
 
-      resetAllBodyStructures();
-      state.refAreas = renderTargetExposureViews(target, true);
-      evaluateExposureNow();
+      if (opts.isTutorial) {
+        state.tutorialDone = true;
+      }
+      savePrefs();
+
+      applyInitialCullState();
+      createTargetGhost(target);
+      state.exposureRatio = exposure(targetId, state.removedIdSet);
+
       startTimer();
       updateCanvasCursor();
       renderSidebarPane();
       renderHud();
-      api.setCameraPreset('reset');
+      renderBottomBar();
+      renderTray();
+      flyToBestView(target);
+
+      if (opts.isTutorial) {
+        api.showToast('Tutorial: Tap the yellow outer structures to expose the cyan target!');
+      } else if (state.exposureRatio >= EXPOSURE_WIN_RATIO) {
+        // Guard in case target starts nearly exposed
+        state.exposureRatio = Math.min(0.55, state.exposureRatio);
+      }
+
+      if (api.closeSidebarIfNarrow) api.closeSidebarIfNarrow();
     }
 
-    function beginSandbox() {
-      clearTimeout(state.exposureDebounceHandle);
-      clearHintOverlay();
+    function beginFreeDissect() {
+      ensureOccIndex();
+      clearHintHighlight();
+      clearGhostOverlay();
       stopTimer();
 
       state.playMode = 'sandbox';
       savePrefs();
-      state.missionActive = true;
+      state.runActive = true;
       state.missionStatus = 'playing';
       state.target = null;
-      state.refAreas = null;
+      state.targetId = -1;
+      state.targetPar = 0;
       state.exposureRatio = 0;
+      state.removedIdSet.clear();
+      state.removedStack = [];
       state.penaltyTotal = 0;
       state.removalsCount = 0;
       state.damageCount = 0;
-      state.probesUsed = 0;
-      state.peelUses = 0;
       state.hintUses = 0;
-      state.probeText = '';
       state.elapsedBeforePauseMs = 0;
-      if (state.tool === 'none') state.tool = 'scalpel';
+      state.showBlockers = false;
+      state.tool = 'remove';
 
-      resetAllBodyStructures();
+      applyInitialCullState();
       updateCanvasCursor();
       renderSidebarPane();
       renderHud();
-    }
-
-    function startRandomCase() {
-      if (!state.depthComputed) {
-        startDepthPrecompute();
-        return;
-      }
-      const pool = getMissionPool();
-      if (pool.length === 0) {
-        api.showToast('No targets match the selected tier and systems.');
-        return;
-      }
-      const candidates = pool.length > 1 && state.target
-        ? pool.filter((s) => s !== state.target)
-        : pool;
-      const pick = candidates[Math.floor(Math.random() * candidates.length)];
-      beginMission(pick);
+      renderBottomBar();
+      renderTray();
+      api.setCameraPreset('reset');
       if (api.closeSidebarIfNarrow) api.closeSidebarIfNarrow();
     }
 
-    function startDailyCase() {
-      if (!state.depthComputed) {
-        startDepthPrecompute();
+    function startCase() {
+      ensureOccIndex();
+      if (!state.tutorialDone && Object.keys(state.bests).length === 0) {
+        const tut = pickTutorialTarget();
+        if (tut) {
+          beginCase(tut, { isTutorial: true });
+          return;
+        }
+      }
+      const pool = getPool();
+      if (pool.length === 0) {
+        api.showToast('No targets match this difficulty and filter set.');
         return;
       }
-      let pool = getMissionPool();
+      beginCase(pickWeightedRandomTarget(pool));
+    }
+
+    function startDailyCase() {
+      ensureOccIndex();
+      let pool = getPool();
       if (pool.length === 0) {
-        pool = state.eligibleTargets.filter((s) => s.dissectTier === state.tier);
+        pool = eligibleTargets.filter((s) => s.dissectTier === state.tier);
       }
-      if (pool.length === 0) pool = state.eligibleTargets;
+      if (pool.length === 0) pool = eligibleTargets;
       if (pool.length === 0) {
         api.showToast('No eligible targets available.');
         return;
       }
       const seedStr = `${getTodaySeedStr()}|${state.tier}`;
       const idx = hashString(seedStr) % pool.length;
-      beginMission(pool[idx]);
-      if (api.closeSidebarIfNarrow) api.closeSidebarIfNarrow();
+      beginCase(pool[idx]);
       api.showToast(`Daily Case (${getTodaySeedStr()} · ${state.tier})`);
     }
 
-    function startDailyOrRandomPrompt() {
-      const pool = getMissionPool();
-      if (pool.length > 0) {
-        const pick = pool[Math.floor(Math.random() * pool.length)];
-        beginMission(pick);
-      } else {
-        renderSidebarPane();
+    // =======================================================================
+    // Target Cut Undo Modal & Win Modal
+    // =======================================================================
+    function offerTargetCutUndo(hitTarget) {
+      stopTimer();
+      state.missionStatus = 'pausedCut';
+      triggerDamageFlash();
+      api.setStructureState(hitTarget, {
+        visible: true,
+        opacity: 1.0,
+        highlight: true,
+        highlightColor: 0xef4444,
+        emissiveIntensity: 0.85,
+      });
+      renderHud();
+
+      let handled = false;
+      const applyUndoCut = () => {
+        state.damageCount += 1;
+        state.penaltyTotal += TARGET_CUT_PENALTY;
+        state.missionStatus = 'playing';
+        api.setStructureState(hitTarget, { highlight: false });
+        refreshBlockerHighlights();
+        startTimer();
         renderHud();
-      }
+        api.showToast(`Restored target (−${TARGET_CUT_PENALTY})`);
+      };
+
+      api.openModal('You cut the target!', (body) => {
+        const p = document.createElement('p');
+        p.style.margin = '0';
+        p.textContent = `You tapped ${api.getDisplayName(hitTarget)} instead of exposing it. Undo this cut for −${TARGET_CUT_PENALTY} points?`;
+        body.appendChild(p);
+
+        const actions = document.createElement('div');
+        actions.className = 'dissect-btn-row';
+
+        const undoBtn = document.createElement('button');
+        undoBtn.type = 'button';
+        undoBtn.className = 'primary-btn';
+        undoBtn.textContent = `Undo (−${TARGET_CUT_PENALTY})`;
+        undoBtn.addEventListener('click', () => {
+          handled = true;
+          api.closeModal();
+          applyUndoCut();
+        });
+
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'modal-btn';
+        retryBtn.textContent = 'Retry case';
+        retryBtn.addEventListener('click', () => {
+          handled = true;
+          api.closeModal();
+          beginCase(hitTarget);
+        });
+
+        const newBtn = document.createElement('button');
+        newBtn.type = 'button';
+        newBtn.className = 'modal-btn';
+        newBtn.textContent = 'New case';
+        newBtn.addEventListener('click', () => {
+          handled = true;
+          api.closeModal();
+          startCase();
+        });
+
+        actions.append(undoBtn, retryBtn, newBtn);
+        body.appendChild(actions);
+      }, () => {
+        if (!handled && state.active && state.missionStatus === 'pausedCut') {
+          applyUndoCut();
+        }
+      });
     }
 
-    /**
-     * Star thresholds documented for Dissect missions:
-     *   par = max(1, ceil(0.5 * frontCountOfBestView))
-     *   3 stars: 0 damage, removals <= max(par + 1, ceil(par * 1.25)), score >= 700
-     *   2 stars: score >= 450 and (damage <= 1 or removals <= par * 2 + 2)
-     *   1 star:  mission exposure >= 60%
-     */
-    function computeStars(score, removals, damage, par) {
-      if (damage === 0 && removals <= Math.max(par + 1, Math.ceil(par * 1.25)) && score >= 700) {
-        return 3;
-      }
-      if (score >= 450 && (damage <= 1 || removals <= par * 2 + 2)) {
-        return 2;
-      }
-      return 1;
-    }
-
-    function recordMissionCompletion(target, tier, score, stars, elapsedSec, removals, damage) {
+    function recordCompletion(target, tier, score, stars, elapsedSec, removals, damage) {
       const missionId = `${target.name}|${tier}`;
       const prev = state.bests[missionId];
-      if (!prev || score > prev.score) {
+      if (!prev || score > prev.score || stars > prev.stars) {
         state.bests[missionId] = {
           missionId,
           targetKey: target.key,
           tier,
-          score,
-          stars,
+          score: prev ? Math.max(prev.score, score) : score,
+          stars: prev ? Math.max(prev.stars, stars) : stars,
           timeSec: Math.round(elapsedSec),
           removals,
           damage,
@@ -1151,7 +1446,6 @@
         };
         api.storage.save(DISSECT_KEYS.bests, state.bests);
       }
-
       if (!state.studied.includes(target.key)) {
         state.studied.unshift(target.key);
         if (state.studied.length > 60) state.studied.length = 60;
@@ -1166,19 +1460,21 @@
       renderSidebarPane();
     }
 
-    function buildIdentifyChoices(target) {
+    function buildNameItChoices(target) {
       const mode = api.getNamesMode();
       const labelFor = (s) => api.getDisplayName(s, mode);
       const used = new Set([labelFor(target).toLowerCase()]);
 
-      const sameSys = allStructures.filter(
-        (s) => s.key !== target.key && s.sys === target.sys && !used.has(labelFor(s).toLowerCase())
-      );
-      const otherSys = allStructures.filter(
-        (s) => s.key !== target.key && s.sys !== target.sys && !used.has(labelFor(s).toLowerCase())
-      );
+      const isOk = (s) => {
+        if (s.key === target.key) return false;
+        if (mode === 'la' && !s.la) return false;
+        return !used.has(labelFor(s).toLowerCase());
+      };
 
+      const sameSys = allStructures.filter((s) => s.sys === target.sys && isOk(s));
+      const otherSys = allStructures.filter((s) => s.sys !== target.sys && isOk(s));
       const pickRandom = (arr) => arr.splice(Math.floor(Math.random() * arr.length), 1)[0];
+
       const distractors = [];
       while (distractors.length < 3 && sameSys.length > 0) {
         const c = pickRandom(sameSys);
@@ -1205,20 +1501,21 @@
       return choices;
     }
 
-    function handleMissionSuccess() {
+    function handleCaseSuccess() {
       if (state.missionStatus !== 'playing' || !state.target) return;
-      clearTimeout(state.exposureDebounceHandle);
-      clearHintOverlay();
+      clearHintHighlight();
+      clearGhostOverlay();
       stopTimer();
       state.missionStatus = 'won';
 
       const target = state.target;
-      const tier = state.tier;
+      const tier = target.dissectTier || state.tier;
+      const par = state.targetPar;
       const elapsedSec = getElapsedSeconds();
-      const baseScore = computeScore();
-      const frontCount = (target.dissectFrontCounts && target.dissectFrontCounts[state.bestViewKey]) || target.dissectDepth || 1;
-      const par = Math.max(1, Math.ceil(0.5 * frontCount));
-      const stars = computeStars(baseScore, state.removalsCount, state.damageCount, par);
+      const timeBonus = computeTimeBonus(elapsedSec);
+      const damagePenalty = state.damageCount * DAMAGE_PENALTY;
+      const finalScore = computeScore(true);
+      const stars = computeStars(state.removalsCount, par);
 
       api.setStructureState(target, {
         visible: true,
@@ -1229,55 +1526,50 @@
       });
       api.flyTo(target);
 
-      recordMissionCompletion(target, tier, baseScore, stars, elapsedSec, state.removalsCount, state.damageCount);
-      addCareerXp(baseScore);
+      recordCompletion(target, tier, finalScore, stars, elapsedSec, state.removalsCount, state.damageCount);
+      addCareerXp(finalScore);
       renderHud();
+      renderBottomBar();
       renderSidebarPane();
 
-      // Open Results Modal with "Identify it" (+200)
-      let currentScore = baseScore;
+      let currentScore = finalScore;
       let identifyAnswered = false;
-      const choices = buildIdentifyChoices(target);
+      const choices = buildNameItChoices(target);
 
-      api.openModal('Dissection Complete!', (body) => {
+      api.openModal('Target Exposed!', (body) => {
         const starStr = '★'.repeat(stars) + '☆'.repeat(3 - stars);
+
         const hero = document.createElement('div');
-        hero.style.display = 'flex';
-        hero.style.flexWrap = 'wrap';
-        hero.style.justifyContent = 'space-between';
-        hero.style.alignItems = 'center';
-        hero.style.gap = '8px';
+        hero.className = 'dissect-win-hero';
         hero.innerHTML = `
           <div>
-            <div style="font-size:15px;font-weight:650;">${escapeHtml(api.getDisplayName(target))}</div>
-            <div style="font-size:12px;color:var(--text-secondary);">Exposed ${Math.round(state.exposureRatio * 100)}% (${state.bestViewKey}) &middot; Par ${par} removals</div>
+            <div class="dissect-win-title">${escapeHtml(api.getDisplayName(target))}</div>
+            <div class="dissect-win-sub">Time bonus +${timeBonus}${damagePenalty > 0 ? ` · Damage −${damagePenalty}` : ''}</div>
           </div>
-          <div class="dissect-stars" style="font-size:20px;">${starStr}</div>
+          <div class="dissect-stars" style="font-size:22px;">${starStr}</div>
         `;
         body.appendChild(hero);
 
         const summary = document.createElement('div');
         summary.className = 'dissect-result-summary';
         const scoreCell = document.createElement('div');
-        scoreCell.innerHTML = `Score: <strong>${currentScore}</strong>`;
+        scoreCell.innerHTML = `<span class="stat-k">Score</span><strong>${currentScore}</strong>`;
         const remCell = document.createElement('div');
-        remCell.innerHTML = `Removals: <strong>${state.removalsCount}</strong> (Par ${par})`;
-        const dmgCell = document.createElement('div');
-        dmgCell.innerHTML = `Damage: <strong>${state.damageCount}</strong>`;
+        remCell.innerHTML = `<span class="stat-k">Removals</span><strong>${state.removalsCount} / par ${par}</strong>`;
         const timeCell = document.createElement('div');
-        timeCell.innerHTML = `Time: <strong>${formatTime(elapsedSec)}</strong>`;
-        summary.append(scoreCell, remCell, dmgCell, timeCell);
+        timeCell.innerHTML = `<span class="stat-k">Time</span><strong>${formatTime(elapsedSec)}</strong>`;
+        summary.append(scoreCell, remCell, timeCell);
         body.appendChild(summary);
 
-        // Identify it (+200)
+        // Optional "Name it" +200 bonus
         const idCard = document.createElement('div');
         idCard.className = 'quiz-card';
         const idTitle = document.createElement('h3');
-        idTitle.textContent = `Follow-up: Identify it (+${IDENTIFY_BONUS})`;
+        idTitle.textContent = `Name it bonus (+${IDENTIFY_BONUS})`;
         idCard.appendChild(idTitle);
 
         const choiceList = document.createElement('div');
-        choiceList.className = 'choice-list';
+        choiceList.className = 'dissect-choice-grid';
         const fbDiv = document.createElement('div');
         fbDiv.className = 'quiz-feedback hidden';
 
@@ -1299,16 +1591,14 @@
             fbDiv.classList.remove('hidden', 'right', 'wrong');
             if (isRight) {
               currentScore += IDENTIFY_BONUS;
-              const newStars = computeStars(currentScore, state.removalsCount, state.damageCount, par);
-              scoreCell.innerHTML = `Score: <strong>${currentScore}</strong> (+${IDENTIFY_BONUS})`;
-              recordMissionCompletion(target, tier, currentScore, newStars, elapsedSec, state.removalsCount, state.damageCount);
+              scoreCell.innerHTML = `<span class="stat-k">Score</span><strong>${currentScore}</strong>`;
+              recordCompletion(target, tier, currentScore, stars, elapsedSec, state.removalsCount, state.damageCount);
               addCareerXp(IDENTIFY_BONUS);
-              renderSidebarPane();
               fbDiv.classList.add('right');
-              fbDiv.textContent = `Correct! +${IDENTIFY_BONUS} bonus XP & score.`;
+              fbDiv.textContent = `Correct! +${IDENTIFY_BONUS} bonus.`;
             } else {
               fbDiv.classList.add('wrong');
-              fbDiv.textContent = `Incorrect — the structure is ${api.getDisplayName(target)}.`;
+              fbDiv.textContent = `It is ${api.getDisplayName(target)}.`;
             }
           });
           choiceList.appendChild(btn);
@@ -1320,17 +1610,13 @@
         const actions = document.createElement('div');
         actions.className = 'dissect-btn-row';
 
-        const bmBtn = document.createElement('button');
-        bmBtn.type = 'button';
-        bmBtn.className = 'modal-btn';
-        const syncBmText = () => {
-          bmBtn.textContent = api.isBookmarked(target) ? '★ Bookmarked' : '☆ Bookmark';
-        };
-        syncBmText();
-        bmBtn.addEventListener('click', () => {
-          api.toggleBookmark(target);
-          syncBmText();
-          renderSidebarPane();
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'primary-btn';
+        nextBtn.textContent = 'Next case';
+        nextBtn.addEventListener('click', () => {
+          api.closeModal();
+          startCase();
         });
 
         const retryBtn = document.createElement('button');
@@ -1339,106 +1625,47 @@
         retryBtn.textContent = 'Retry';
         retryBtn.addEventListener('click', () => {
           api.closeModal();
-          beginMission(target);
+          beginCase(target);
         });
 
-        const nextBtn = document.createElement('button');
-        nextBtn.type = 'button';
-        nextBtn.className = 'primary-btn';
-        nextBtn.textContent = 'Next Random Case';
-        nextBtn.addEventListener('click', () => {
-          api.closeModal();
-          startRandomCase();
+        const bmBtn = document.createElement('button');
+        bmBtn.type = 'button';
+        bmBtn.className = 'modal-btn';
+        const syncBm = () => {
+          bmBtn.textContent = api.isBookmarked(target) ? '★ Saved' : '☆ Save';
+        };
+        syncBm();
+        bmBtn.addEventListener('click', () => {
+          api.toggleBookmark(target);
+          syncBm();
         });
 
-        actions.append(bmBtn, retryBtn, nextBtn);
-        body.appendChild(actions);
-      });
-    }
-
-    function handleMissionFailed(hitTarget) {
-      clearTimeout(state.exposureDebounceHandle);
-      clearHintOverlay();
-      stopTimer();
-      state.missionStatus = 'failed';
-      triggerDamageFlash();
-
-      api.setStructureState(hitTarget, {
-        visible: true,
-        opacity: 1.0,
-        highlight: true,
-        highlightColor: 0xef4444,
-        emissiveIntensity: 0.85,
-      });
-      renderHud();
-
-      api.openModal('Mission Failed', (body) => {
-        const msg = document.createElement('p');
-        msg.style.margin = '0';
-        msg.textContent = `You cut the target structure (${api.getDisplayName(hitTarget)}) with the scalpel instead of exposing it!`;
-        body.appendChild(msg);
-
-        const actions = document.createElement('div');
-        actions.className = 'dissect-btn-row';
-
-        const retryBtn = document.createElement('button');
-        retryBtn.type = 'button';
-        retryBtn.className = 'primary-btn';
-        retryBtn.textContent = 'Retry Mission';
-        retryBtn.addEventListener('click', () => {
-          api.closeModal();
-          beginMission(hitTarget);
-        });
-
-        const newBtn = document.createElement('button');
-        newBtn.type = 'button';
-        newBtn.className = 'modal-btn';
-        newBtn.textContent = 'New Random Case';
-        newBtn.addEventListener('click', () => {
-          api.closeModal();
-          startRandomCase();
-        });
-
-        actions.append(retryBtn, newBtn);
+        actions.append(nextBtn, retryBtn, bmBtn);
         body.appendChild(actions);
       });
     }
 
     // =======================================================================
-    // UI Rendering: HUD, Tray & Sidebar Panel
+    // UI Rendering: HUD, Bottom Bar, Tray & Entry Sidebar
     // =======================================================================
-    function escapeHtml(str) {
-      return String(str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    }
-
-    const TOOL_ICONS = {
-      orbit: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>',
-      scalpel: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 21l4-4"/><path d="M7 17L19 5l2 2L9 19z"/><path d="M14 10l2 2"/></svg>',
+    const ICONS = {
+      remove: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 21l4-4"/><path d="M7 17L19 5l2 2L9 19z"/></svg>',
       peel: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>',
       probe: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>',
-      restore: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>',
+      undo: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>',
       hint: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.7.6 1 1.3 1 2.3h6c0-1 .3-1.7 1-2.3A7 7 0 0 0 12 2z"/></svg>',
-      reset: '<svg class="dissect-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
+      stepCase: '<svg class="dissect-step-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
+      stepTap: '<svg class="dissect-step-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 13V4.5a1.5 1.5 0 0 1 3 0V12"/><path d="M11 11.5v-2a1.5 1.5 0 0 1 3 0V12"/><path d="M14 10.5a1.5 1.5 0 0 1 3 0V12"/><path d="M17 11.5a1.5 1.5 0 0 1 3 0V16a6 6 0 0 1-6 6h-2a6 6 0 0 1-5.4-3.4L4.2 14a1.5 1.5 0 0 1 2.3-1.7L8 13.5"/></svg>',
+      stepTarget: '<svg class="dissect-step-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1"/></svg>',
     };
 
-    function updateHudTimerAndScore() {
+    function updateHudTimer() {
       const timeEl = dom.hud.querySelector('[data-hud="time"]');
-      const scoreEl = dom.hud.querySelector('[data-hud="score"]');
-      if (!timeEl || !scoreEl) {
-        renderHud();
-        return;
-      }
-      timeEl.textContent = formatTime(getElapsedSeconds());
-      scoreEl.textContent = String(computeScore());
+      if (timeEl) timeEl.textContent = formatTime(getElapsedSeconds());
     }
 
     function renderHud() {
-      if (!state.active) {
+      if (!state.active || !state.runActive) {
         dom.hud.classList.add('hidden');
         return;
       }
@@ -1451,122 +1678,134 @@
       const title = document.createElement('div');
       title.className = 'dissect-mission-title';
       if (state.playMode === 'sandbox') {
-        title.textContent = 'Sandbox Dissection';
+        title.textContent = 'Free dissect';
       } else if (state.target) {
-        title.textContent = `Expose: ${api.getDisplayName(state.target)}`;
-      } else if (state.depthComputing) {
-        title.textContent = `Preparing Dissect (${state.depthProgress}%)...`;
-      } else {
-        title.textContent = 'Select a mission from the Dissect panel';
+        title.textContent = `Expose the ${api.getDisplayName(state.target)}`;
       }
 
       const stats = document.createElement('div');
       stats.className = 'dissect-hud-stats';
-      if (state.playMode === 'mission') {
-        const probesLeft = Math.max(0, FREE_PROBES - state.probesUsed);
+      if (state.playMode === 'cases' && state.target) {
         stats.innerHTML = `
-          <span class="dissect-stat-pill">Time <strong data-hud="time">${formatTime(getElapsedSeconds())}</strong></span>
-          <span class="dissect-stat-pill">Score <strong data-hud="score">${computeScore()}</strong></span>
-          <span class="dissect-stat-pill">Probes <strong>${probesLeft}/${FREE_PROBES}</strong></span>
+          <span class="dissect-stat-pill"><strong>${state.removalsCount}</strong> removed · par <strong>${state.targetPar}</strong></span>
+          <span class="dissect-stat-pill" data-hud="time">${formatTime(getElapsedSeconds())}</span>
+          <span class="dissect-stat-pill"><strong data-hud="score">${computeScore(false)}</strong> pts</span>
         `;
       } else {
-        stats.innerHTML = `<span class="dissect-stat-pill">Removed <strong>${state.removedStack.length}</strong></span>`;
+        stats.innerHTML = `<span class="dissect-stat-pill"><strong>${state.removedStack.length}</strong> removed</span>`;
       }
 
       topRow.append(title, stats);
       dom.hud.appendChild(topRow);
 
-      if (state.playMode === 'mission' && state.target) {
-        const expWrap = document.createElement('div');
-        expWrap.className = 'dissect-exposure-wrap';
+      const secondRow = document.createElement('div');
+      secondRow.className = 'dissect-exposure-wrap';
+
+      if (state.playMode === 'cases' && state.target) {
         const pct = Math.min(100, Math.round(state.exposureRatio * 100));
-        const viewLabel = state.bestViewKey.charAt(0).toUpperCase() + state.bestViewKey.slice(1);
-        expWrap.innerHTML = `
+        secondRow.innerHTML = `
           <div class="dissect-exposure-track" aria-label="Target exposure progress">
             <div class="dissect-exposure-fill" style="width:${pct}%"></div>
-            <div class="dissect-exposure-target" title="60% target exposure threshold"></div>
+            <div class="dissect-exposure-target" title="60% needed"></div>
           </div>
-          <span class="dissect-exposure-label">Exposure: <strong>${pct}%</strong> / 60% (${viewLabel})</span>
+          <span class="dissect-exposure-label">Exposed <strong>${pct}%</strong> → 60% needed</span>
         `;
-        dom.hud.appendChild(expWrap);
       }
 
-      if (state.probeText) {
-        const probeLine = document.createElement('div');
-        probeLine.className = 'dissect-probe-readout';
-        probeLine.textContent = `Probe: ${state.probeText}`;
-        dom.hud.appendChild(probeLine);
+      const hudActions = document.createElement('div');
+      hudActions.className = 'dissect-hud-actions';
+
+      if (state.playMode === 'cases' && state.target) {
+        const recBtn = document.createElement('button');
+        recBtn.type = 'button';
+        recBtn.className = 'mini-btn';
+        recBtn.textContent = 'Re-centre';
+        recBtn.title = 'Return camera to best view';
+        recBtn.addEventListener('click', () => flyToBestView(state.target));
+        hudActions.appendChild(recBtn);
+
+        if (state.tier === 'easy') {
+          const blkBtn = document.createElement('button');
+          blkBtn.type = 'button';
+          blkBtn.className = 'mini-btn' + (state.showBlockers ? ' active' : '');
+          blkBtn.setAttribute('aria-pressed', String(state.showBlockers));
+          blkBtn.textContent = 'Show blockers';
+          blkBtn.addEventListener('click', () => {
+            state.showBlockers = !state.showBlockers;
+            refreshBlockerHighlights();
+            renderHud();
+          });
+          hudActions.appendChild(blkBtn);
+        }
+      } else {
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'mini-btn';
+        resetBtn.textContent = 'Reset';
+        resetBtn.addEventListener('click', beginFreeDissect);
+        hudActions.appendChild(resetBtn);
       }
 
-      const toolsRow = document.createElement('div');
-      toolsRow.className = 'dissect-tools-row';
+      secondRow.appendChild(hudActions);
+      dom.hud.appendChild(secondRow);
+    }
 
-      const makeToolBtn = (iconKey, label, keyText, titleText, active, disabled, onClick) => {
+    function renderBottomBar() {
+      if (!state.active || !state.runActive) {
+        dom.bottomBar.classList.add('hidden');
+        return;
+      }
+      dom.bottomBar.classList.remove('hidden');
+      dom.bottomBar.innerHTML = '';
+
+      const canAct = state.playMode === 'sandbox' || state.missionStatus === 'playing';
+      const makeBtn = (iconKey, label, sub, active, disabled, onClick) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'dissect-tool-btn' + (active ? ' active' : '');
+        btn.className = 'dissect-bar-btn' + (active ? ' active' : '');
         btn.setAttribute('aria-pressed', String(Boolean(active)));
-        if (titleText) btn.title = titleText;
         btn.disabled = Boolean(disabled);
-        const iconHtml = TOOL_ICONS[iconKey] || '';
-        const keyHtml = keyText ? `<span class="dissect-tool-key">${escapeHtml(keyText)}</span>` : '';
-        btn.innerHTML = `${iconHtml}<span>${escapeHtml(label)}</span>${keyHtml}`;
+        const subHtml = sub ? `<span class="dissect-bar-sub">${escapeHtml(sub)}</span>` : '';
+        btn.innerHTML = `${ICONS[iconKey] || ''}<span class="dissect-bar-lbl">${escapeHtml(label)}</span>${subHtml}`;
         btn.addEventListener('click', onClick);
         return btn;
       };
 
-      const canAct = state.playMode === 'sandbox' || state.missionStatus === 'playing';
-      toolsRow.append(
-        makeToolBtn('orbit', 'Orbit', '', 'Orbit / Inspect without cutting (Esc)', state.tool === 'none', !canAct, () => setTool('none')),
-        makeToolBtn('scalpel', 'Scalpel', '1', 'Scalpel: tap structure to remove (1)', state.tool === 'scalpel', !canAct, () => setTool('scalpel')),
-        makeToolBtn('peel', 'Peel', '2', 'Layer Peel: tap body to peel outer layer (2)', state.tool === 'peel', !canAct, () => setTool('peel')),
-        makeToolBtn('probe', 'Probe', '3', 'Probe: tap structure to identify it (3)', state.tool === 'probe', !canAct, () => setTool('probe')),
-        makeToolBtn(
-          'restore',
-          state.playMode === 'mission' ? `Undo −${RESTORE_PENALTY}` : 'Undo',
-          '4',
-          'Restore last removed structure (4)',
+      dom.bottomBar.appendChild(
+        makeBtn('remove', 'Remove', '', state.tool === 'remove', !canAct, () => setTool('remove'))
+      );
+      dom.bottomBar.appendChild(
+        makeBtn(
+          'peel',
+          'Peel layer',
+          state.playMode === 'cases' ? `−${PEEL_PENALTY}` : '',
+          false,
+          !canAct,
+          handlePeelLayer
+        )
+      );
+      dom.bottomBar.appendChild(
+        makeBtn('probe', 'Probe', '', state.tool === 'probe', !canAct, () => setTool('probe'))
+      );
+      dom.bottomBar.appendChild(
+        makeBtn(
+          'undo',
+          'Undo',
+          state.playMode === 'cases' ? `−${RESTORE_PENALTY}` : '',
           false,
           !canAct || state.removedStack.length === 0,
           () => restoreStructure()
         )
       );
-
-      if (state.playMode === 'mission') {
-        toolsRow.appendChild(
-          makeToolBtn(
-            'hint',
-            `Hint −${HINT_PENALTY}`,
-            '',
-            `X-ray target hint (−${HINT_PENALTY} pts)`,
-            false,
-            !canAct || !state.target,
-            activateHintPulse
-          )
+      if (state.playMode === 'cases') {
+        dom.bottomBar.appendChild(
+          makeBtn('hint', 'Hint', `−${getHintCost()}`, false, !canAct || !state.target, activateHint)
         );
       }
-
-      toolsRow.appendChild(
-        makeToolBtn(
-          'reset',
-          'Reset',
-          '',
-          'Reset body / restart mission',
-          false,
-          false,
-          () => {
-            if (state.playMode === 'sandbox') beginSandbox();
-            else if (state.target) beginMission(state.target);
-            else resetAllBodyStructures();
-          }
-        )
-      );
-
-      dom.hud.appendChild(toolsRow);
     }
 
     function renderTray() {
-      if (!state.active) {
+      if (!state.active || !state.runActive) {
         dom.tray.classList.add('hidden');
         return;
       }
@@ -1579,17 +1818,6 @@
       const title = document.createElement('span');
       title.textContent = `Tray (${state.removedStack.length})`;
 
-      const headerBtns = document.createElement('div');
-      headerBtns.style.display = 'flex';
-      headerBtns.style.gap = '4px';
-
-      const undoBtn = document.createElement('button');
-      undoBtn.type = 'button';
-      undoBtn.className = 'mini-btn';
-      undoBtn.textContent = 'Restore Last';
-      undoBtn.disabled = state.removedStack.length === 0 || (state.playMode === 'mission' && state.missionStatus !== 'playing');
-      undoBtn.addEventListener('click', () => restoreStructure());
-
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
       toggleBtn.className = 'mini-btn';
@@ -1600,8 +1828,7 @@
         renderTray();
       });
 
-      headerBtns.append(undoBtn, toggleBtn);
-      header.append(title, headerBtns);
+      header.append(title, toggleBtn);
       dom.tray.appendChild(header);
 
       if (state.trayCollapsed) return;
@@ -1629,7 +1856,7 @@
           resBtn.type = 'button';
           resBtn.className = 'mini-btn';
           resBtn.textContent = 'Restore';
-          resBtn.disabled = state.playMode === 'mission' && state.missionStatus !== 'playing';
+          resBtn.disabled = state.playMode === 'cases' && state.missionStatus !== 'playing';
           resBtn.addEventListener('click', () => restoreStructure(s));
 
           item.append(nameSpan, resBtn);
@@ -1640,161 +1867,222 @@
       dom.tray.appendChild(body);
     }
 
+    function getBestStarsSummaryForTier(tier) {
+      let maxStars = 0;
+      let solved = 0;
+      const vals = Object.values(state.bests);
+      for (let i = 0; i < vals.length; i++) {
+        const b = vals[i];
+        if (b && b.tier === tier) {
+          solved++;
+          if (b.stars > maxStars) maxStars = b.stars;
+        }
+      }
+      return { maxStars, solved };
+    }
+
     function renderSidebarPane() {
       dom.pane.innerHTML = '';
 
-      // 1. Career XP & Level Card
+      // 1. Career Bar + "?" How to play button
       const { level, inLevel, nextLevelXp } = getLevelInfo(state.xp);
       const careerCard = document.createElement('div');
       careerCard.className = 'quiz-card';
-      careerCard.innerHTML = `
-        <div class="dissect-career-top">
-          <strong>Dissector Level ${level}</strong>
-          <span style="color:var(--text-secondary)">${state.xp} XP</span>
-        </div>
-        <div class="dissect-xp-track" aria-label="Career XP progress">
-          <div class="dissect-xp-fill" style="width:${Math.round((inLevel / nextLevelXp) * 100)}%"></div>
-        </div>
-      `;
+      const topBar = document.createElement('div');
+      topBar.className = 'dissect-career-top';
+      topBar.innerHTML = `<strong>Level ${level}</strong><span style="color:var(--text-secondary)">${state.xp} XP</span>`;
+
+      const helpBtn = document.createElement('button');
+      helpBtn.type = 'button';
+      helpBtn.className = 'mini-btn';
+      helpBtn.textContent = '?';
+      helpBtn.title = 'How to play';
+      helpBtn.setAttribute('aria-expanded', String(state.showHowTo));
+      helpBtn.addEventListener('click', () => {
+        state.showHowTo = !state.showHowTo;
+        savePrefs();
+        renderSidebarPane();
+      });
+      topBar.appendChild(helpBtn);
+
+      const xpTrack = document.createElement('div');
+      xpTrack.className = 'dissect-xp-track';
+      xpTrack.innerHTML = `<div class="dissect-xp-fill" style="width:${Math.round((inLevel / nextLevelXp) * 100)}%"></div>`;
+      careerCard.append(topBar, xpTrack);
       dom.pane.appendChild(careerCard);
 
-      // 2. Mode & Mission Setup Card
+      // 2. How to Play card (first time or toggled via "?")
+      if (state.showHowTo) {
+        const howCard = document.createElement('div');
+        howCard.className = 'quiz-card dissect-howto-card';
+        const hdr = document.createElement('div');
+        hdr.className = 'dissect-howto-hdr';
+        hdr.innerHTML = '<h3>How to play</h3>';
+        const gotIt = document.createElement('button');
+        gotIt.type = 'button';
+        gotIt.className = 'mini-btn';
+        gotIt.textContent = 'Hide';
+        gotIt.addEventListener('click', () => {
+          state.showHowTo = false;
+          savePrefs();
+          renderSidebarPane();
+        });
+        hdr.appendChild(gotIt);
+
+        const steps = document.createElement('div');
+        steps.className = 'dissect-howto-steps';
+        steps.innerHTML = `
+          <div class="dissect-howto-step">${ICONS.stepCase}<span><strong>1. Read the case</strong> — Check the target and par removals.</span></div>
+          <div class="dissect-howto-step">${ICONS.stepTap}<span><strong>2. Tap outside in</strong> — Tap structures to remove; drag to orbit.</span></div>
+          <div class="dissect-howto-step">${ICONS.stepTarget}<span><strong>3. Expose target</strong> — Reach 60% without cutting it.</span></div>
+        `;
+        howCard.append(hdr, steps);
+        dom.pane.appendChild(howCard);
+      }
+
+      // 3. Mode Toggle: Cases | Free dissect
       const setupCard = document.createElement('div');
       setupCard.className = 'quiz-card';
-      const setupH3 = document.createElement('h3');
-      setupH3.textContent = 'Dissection Mode';
-      setupCard.appendChild(setupH3);
 
       const modeRow = document.createElement('div');
       modeRow.className = 'dissect-seg-row two-col';
-      const btnMissionMode = document.createElement('button');
-      btnMissionMode.type = 'button';
-      btnMissionMode.className = 'vp-btn' + (state.playMode === 'mission' ? ' active' : '');
-      btnMissionMode.setAttribute('aria-pressed', String(state.playMode === 'mission'));
-      btnMissionMode.textContent = 'Missions';
-      btnMissionMode.addEventListener('click', () => {
-        if (state.playMode !== 'mission') {
-          state.playMode = 'mission';
+
+      const btnCases = document.createElement('button');
+      btnCases.type = 'button';
+      btnCases.className = 'vp-btn' + (state.playMode === 'cases' ? ' active' : '');
+      btnCases.setAttribute('aria-pressed', String(state.playMode === 'cases'));
+      btnCases.textContent = 'Cases';
+      btnCases.addEventListener('click', () => {
+        if (state.playMode !== 'cases') {
+          state.playMode = 'cases';
           savePrefs();
-          if (state.depthComputed) startRandomCase();
-          else {
-            renderSidebarPane();
-            renderHud();
-          }
+          renderSidebarPane();
         }
       });
 
-      const btnSandboxMode = document.createElement('button');
-      btnSandboxMode.type = 'button';
-      btnSandboxMode.className = 'vp-btn' + (state.playMode === 'sandbox' ? ' active' : '');
-      btnSandboxMode.setAttribute('aria-pressed', String(state.playMode === 'sandbox'));
-      btnSandboxMode.textContent = 'Sandbox';
-      btnSandboxMode.addEventListener('click', () => {
-        beginSandbox();
-        if (api.closeSidebarIfNarrow) api.closeSidebarIfNarrow();
+      const btnFree = document.createElement('button');
+      btnFree.type = 'button';
+      btnFree.className = 'vp-btn' + (state.playMode === 'sandbox' ? ' active' : '');
+      btnFree.setAttribute('aria-pressed', String(state.playMode === 'sandbox'));
+      btnFree.textContent = 'Free dissect';
+      btnFree.addEventListener('click', () => {
+        beginFreeDissect();
       });
-      modeRow.append(btnMissionMode, btnSandboxMode);
+
+      modeRow.append(btnCases, btnFree);
       setupCard.appendChild(modeRow);
 
-      if (state.depthComputing) {
-        const prog = document.createElement('div');
-        prog.className = 'dissect-progress-box';
-        prog.innerHTML = `
-          <span>Analyzing anatomical depth... <strong>${state.depthProgress}%</strong></span>
-          <div class="dissect-xp-track"><div class="dissect-xp-fill" style="width:${state.depthProgress}%"></div></div>
-        `;
-        setupCard.appendChild(prog);
-      } else if (state.playMode === 'mission') {
-        const tierRow = document.createElement('div');
-        tierRow.className = 'dissect-seg-row';
-        for (const t of ['easy', 'medium', 'hard']) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'vp-btn' + (state.tier === t ? ' active' : '');
-          btn.setAttribute('aria-pressed', String(state.tier === t));
-          btn.textContent = t.charAt(0).toUpperCase() + t.slice(1);
-          btn.addEventListener('click', () => {
-            state.tier = t;
-            savePrefs();
-            renderSidebarPane();
-          });
-          tierRow.appendChild(btn);
-        }
-        setupCard.appendChild(tierRow);
+      if (state.playMode === 'cases') {
+        ensureOccIndex();
 
-        const scopeLabel = document.createElement('div');
-        scopeLabel.style.fontSize = '11px';
-        scopeLabel.style.color = 'var(--text-secondary)';
-        scopeLabel.textContent = 'Target System Scope';
-        setupCard.appendChild(scopeLabel);
+        // Primary "Start case" CTA + Daily
+        const ctaRow = document.createElement('div');
+        ctaRow.className = 'dissect-btn-row';
+        const pool = getPool();
 
-        const chips = document.createElement('div');
-        chips.className = 'scope-chips';
-        for (const sys of api.systemOrder) {
-          if (sys === 'integumentary') continue;
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'scope-chip';
-          const active = state.scopeSystems.has(sys);
-          btn.setAttribute('aria-pressed', String(active));
-          btn.textContent = api.systemConfig[sys].label;
-          btn.addEventListener('click', () => {
-            if (state.scopeSystems.has(sys)) {
-              if (state.scopeSystems.size > 1) state.scopeSystems.delete(sys);
-            } else {
-              state.scopeSystems.add(sys);
-            }
-            savePrefs();
-            renderSidebarPane();
-          });
-          chips.appendChild(btn);
-        }
-        setupCard.appendChild(chips);
-
-        const pool = getMissionPool();
-        const poolNote = document.createElement('div');
-        poolNote.style.fontSize = '12px';
-        poolNote.style.color = pool.length ? 'var(--text-secondary)' : '#fca5a5';
-        poolNote.textContent = pool.length
-          ? `Matching targets: ${pool.length}`
-          : 'No targets match this tier + scope. Add systems or change tier.';
-        setupCard.appendChild(poolNote);
-
-        const actionRow = document.createElement('div');
-        actionRow.className = 'dissect-btn-row';
-        const btnRandom = document.createElement('button');
-        btnRandom.type = 'button';
-        btnRandom.className = 'primary-btn';
-        btnRandom.disabled = !state.depthComputed || pool.length === 0;
-        btnRandom.textContent = 'Random Case';
-        btnRandom.addEventListener('click', startRandomCase);
+        const btnStart = document.createElement('button');
+        btnStart.type = 'button';
+        btnStart.className = 'primary-btn dissect-start-btn';
+        btnStart.disabled = !hasOcc || pool.length === 0;
+        btnStart.textContent = 'Start case';
+        btnStart.addEventListener('click', startCase);
 
         const btnDaily = document.createElement('button');
         btnDaily.type = 'button';
         btnDaily.className = 'modal-btn';
-        btnDaily.style.padding = '7px 10px';
-        btnDaily.disabled = !state.depthComputed;
-        btnDaily.textContent = 'Daily Case';
-        btnDaily.title = `Seeded case for ${getTodaySeedStr()}`;
+        btnDaily.disabled = !hasOcc || eligibleTargets.length === 0;
+        btnDaily.textContent = 'Daily';
+        btnDaily.title = `Daily case (${getTodaySeedStr()})`;
         btnDaily.addEventListener('click', startDailyCase);
 
-        actionRow.append(btnRandom, btnDaily);
-        setupCard.appendChild(actionRow);
+        ctaRow.append(btnStart, btnDaily);
+        setupCard.appendChild(ctaRow);
+
+        // 3 Difficulty Cards
+        const tierGrid = document.createElement('div');
+        tierGrid.className = 'dissect-tier-cards';
+        for (const t of TIER_DEFS) {
+          const card = document.createElement('button');
+          card.type = 'button';
+          card.className = 'dissect-tier-card' + (state.tier === t.id ? ' active' : '');
+          card.setAttribute('aria-pressed', String(state.tier === t.id));
+          const { maxStars, solved } = getBestStarsSummaryForTier(t.id);
+          const starsHtml = maxStars > 0
+            ? `<span class="dissect-stars">${'★'.repeat(maxStars)}${'☆'.repeat(3 - maxStars)}</span> <span>(${solved})</span>`
+            : '<span>No stars yet</span>';
+          card.innerHTML = `
+            <div class="dissect-tier-top">
+              <strong>${t.label}</strong>
+              <span class="dissect-tier-par">${t.parLabel}</span>
+            </div>
+            <div class="dissect-tier-desc">${t.desc}</div>
+            <div class="dissect-tier-stars">${starsHtml}</div>
+          `;
+          card.addEventListener('click', () => {
+            state.tier = t.id;
+            savePrefs();
+            renderSidebarPane();
+          });
+          tierGrid.appendChild(card);
+        }
+        setupCard.appendChild(tierGrid);
+
+        // Collapsed Filters accordion
+        const filterBtn = document.createElement('button');
+        filterBtn.type = 'button';
+        filterBtn.className = 'dissect-filters-toggle';
+        filterBtn.setAttribute('aria-expanded', String(state.filtersOpen));
+        filterBtn.innerHTML = `<span>Filters (${state.scopeSystems.size} systems · ${pool.length} cases)</span><span class="caret" aria-hidden="true">&#9662;</span>`;
+        filterBtn.addEventListener('click', () => {
+          state.filtersOpen = !state.filtersOpen;
+          renderSidebarPane();
+        });
+        setupCard.appendChild(filterBtn);
+
+        if (state.filtersOpen) {
+          const chips = document.createElement('div');
+          chips.className = 'scope-chips';
+          for (const sys of api.systemOrder) {
+            if (sys === 'integumentary') continue;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'scope-chip';
+            const active = state.scopeSystems.has(sys);
+            btn.setAttribute('aria-pressed', String(active));
+            btn.textContent = api.systemConfig[sys].label;
+            btn.addEventListener('click', () => {
+              if (state.scopeSystems.has(sys)) {
+                if (state.scopeSystems.size > 1) state.scopeSystems.delete(sys);
+              } else {
+                state.scopeSystems.add(sys);
+              }
+              savePrefs();
+              renderSidebarPane();
+            });
+            chips.appendChild(btn);
+          }
+          setupCard.appendChild(chips);
+        }
       } else {
-        const sbNote = document.createElement('div');
-        sbNote.style.fontSize = '12px';
-        sbNote.style.color = 'var(--text-secondary)';
-        sbNote.textContent = 'Free dissection with no score or penalties. Use Scalpel (1), Layer Peel (2), Probe (3), or Restore (4 / Ctrl+Z).';
-        setupCard.appendChild(sbNote);
+        const desc = document.createElement('div');
+        desc.style.fontSize = '12px';
+        desc.style.color = 'var(--text-secondary)';
+        desc.textContent = 'Explore layer by layer with no target or score. Tap structures to remove, or use Peel layer, Probe, and Undo.';
+        const startFree = document.createElement('button');
+        startFree.type = 'button';
+        startFree.className = 'primary-btn';
+        startFree.textContent = state.runActive && state.playMode === 'sandbox' ? 'Reset body' : 'Start Free dissect';
+        startFree.addEventListener('click', beginFreeDissect);
+        setupCard.append(desc, startFree);
       }
 
       dom.pane.appendChild(setupCard);
 
-      // 3. Top 5 Personal Bests
+      // 4. Personal Bests (Top 5)
       const bestCard = document.createElement('div');
       bestCard.className = 'quiz-card';
       const bestH3 = document.createElement('h3');
-      bestH3.textContent = 'Personal Bests (Top 5)';
+      bestH3.textContent = 'Best cases';
       bestCard.appendChild(bestH3);
 
       const topBests = Object.values(state.bests)
@@ -1805,7 +2093,7 @@
         const empty = document.createElement('div');
         empty.style.fontSize = '12px';
         empty.style.color = 'var(--text-muted)';
-        empty.textContent = 'Complete a mission to record your best scores.';
+        empty.textContent = 'Finish a case to save your best stars and score.';
         bestCard.appendChild(empty);
       } else {
         const list = document.createElement('div');
@@ -1818,7 +2106,7 @@
           row.innerHTML = `
             <div class="dissect-list-main">
               <span class="dissect-list-title" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
-              <span class="dissect-list-sub">${escapeHtml(b.tier)} &middot; ${formatTime(b.timeSec)}</span>
+              <span class="dissect-list-sub">${escapeHtml(b.tier)} · ${formatTime(b.timeSec)}</span>
             </div>
             <div style="text-align:right;flex-shrink:0;">
               <div><strong>${b.score}</strong></div>
@@ -1831,20 +2119,14 @@
       }
       dom.pane.appendChild(bestCard);
 
-      // 4. Studied in Dissect
-      const studiedCard = document.createElement('div');
-      studiedCard.className = 'quiz-card';
-      const studiedH3 = document.createElement('h3');
-      studiedH3.textContent = `Studied in Dissect (${state.studied.length})`;
-      studiedCard.appendChild(studiedH3);
+      // 5. Studied in Dissect
+      if (state.studied.length > 0) {
+        const studiedCard = document.createElement('div');
+        studiedCard.className = 'quiz-card';
+        const studiedH3 = document.createElement('h3');
+        studiedH3.textContent = `Studied (${state.studied.length})`;
+        studiedCard.appendChild(studiedH3);
 
-      if (state.studied.length === 0) {
-        const empty = document.createElement('div');
-        empty.style.fontSize = '12px';
-        empty.style.color = 'var(--text-muted)';
-        empty.textContent = 'Completed mission targets appear here for quick bookmarking.';
-        studiedCard.appendChild(empty);
-      } else {
         const list = document.createElement('div');
         list.className = 'dissect-list';
         for (const key of state.studied) {
@@ -1858,7 +2140,6 @@
           const tSpan = document.createElement('span');
           tSpan.className = 'dissect-list-title';
           tSpan.textContent = api.getDisplayName(s);
-          tSpan.title = api.getDisplayName(s);
           const subSpan = document.createElement('span');
           subSpan.className = 'dissect-list-sub';
           subSpan.textContent = api.systemConfig[s.sys] ? api.systemConfig[s.sys].label : s.sys;
@@ -1869,7 +2150,6 @@
           bmBtn.className = 'mini-btn';
           const isBm = api.isBookmarked(s);
           bmBtn.textContent = isBm ? '★' : '☆';
-          bmBtn.title = isBm ? 'Remove bookmark' : 'Bookmark structure';
           bmBtn.setAttribute('aria-pressed', String(isBm));
           bmBtn.addEventListener('click', () => {
             api.toggleBookmark(s);
@@ -1880,69 +2160,80 @@
           list.appendChild(row);
         }
         studiedCard.appendChild(list);
+        dom.pane.appendChild(studiedCard);
       }
-      dom.pane.appendChild(studiedCard);
     }
 
     // =======================================================================
-    // Mode Lifecycle & Input Wiring
+    // Mode Lifecycle & Pointer Input (Tap = Tool, Drag = Orbit, Long-press = Preview)
     // =======================================================================
     const activePointers = new Map();
     let multiTouchGesture = false;
+    let longPressTimer = null;
+    let longPressShown = false;
+    let hoverRafPending = false;
+    let lastMouseEv = null;
 
     function enterDissectMode() {
       state.active = true;
       state.savedExploreSnapshot = api.getSystemsSnapshot();
+      ensureOccIndex();
       api.addTickHook(onTick);
 
-      if (!state.depthComputed && !state.depthComputing) {
-        startDepthPrecompute();
-      }
-
-      if (!state.missionActive) {
-        resetAllBodyStructures();
+      if (!state.runActive) {
         if (state.playMode === 'sandbox') {
-          beginSandbox();
-        } else if (state.depthComputed) {
-          startDailyOrRandomPrompt();
+          beginFreeDissect();
+        } else {
+          // Show entry screen cleanly and render culled whole body behind it
+          applyInitialCullState();
+          renderSidebarPane();
+          renderHud();
+          renderBottomBar();
+          renderTray();
         }
       } else {
-        api.setAllSystemsOpaque();
-        applyDissectVisibilityState();
-        if (state.playMode === 'mission' && state.missionStatus === 'playing') {
-          startTimer();
+        applyInitialCullState();
+        if (state.playMode === 'cases' && state.target) {
+          createTargetGhost(state.target);
+          if (state.missionStatus === 'playing') startTimer();
         }
+        updateCanvasCursor();
+        renderSidebarPane();
+        renderHud();
+        renderBottomBar();
+        renderTray();
       }
-
-      updateCanvasCursor();
-      renderSidebarPane();
-      renderHud();
-      renderTray();
     }
 
     function leaveDissectMode() {
       state.active = false;
       activePointers.clear();
       multiTouchGesture = false;
-      clearTimeout(state.exposureDebounceHandle);
-      clearHintOverlay();
+      clearTimeout(longPressTimer);
+      longPressShown = false;
+      hideHoverChip();
+      clearHintHighlight();
+      clearGhostOverlay();
       stopTimer();
       api.removeTickHook(onTick);
 
-      // Finalize/clean any in-flight removal animations before restoring Explore
       for (const s of Array.from(state.removingAnims.keys())) {
         finalizeRemoval(s);
       }
-      for (const s of allStructures) {
-        for (const m of s.meshes) {
-          if (m.userData.dissectOrigPos) {
-            m.position.copy(m.userData.dissectOrigPos);
-          }
-        }
+      state.fadingInAnims.clear();
+      for (const s of state.blockerStructs) {
+        s.material.emissive.setHex(0x000000);
+        s.material.emissiveIntensity = 0;
+      }
+      state.blockerStructs.clear();
+
+      for (let i = 0; i < allStructures.length; i++) {
+        const s = allStructures[i];
+        resetStructureTransformAndMat(s, s.visible);
       }
 
-      state.probeHighlight.structure = null;
       dom.hud.classList.add('hidden');
+      dom.bottomBar.classList.add('hidden');
       dom.tray.classList.add('hidden');
       dom.flash.classList.add('hidden');
       dom.flash.classList.remove('active');
@@ -1972,42 +2263,75 @@
 
     api.onEscape(() => {
       if (!state.active) return false;
-      if (state.tool !== 'none') {
-        setTool('none');
-        api.showToast('Orbit mode — select a tool in the HUD to dissect.');
+      if (dom.hoverChip && !dom.hoverChip.classList.contains('hidden')) {
+        hideHoverChip();
         return true;
       }
       return false;
     });
 
-    // Canvas tap/click handling (distinguish single-finger tap from orbit drag & multi-touch pinch/pan)
+    api.controls.addEventListener('change', () => {
+      if (state.active && state.playMode === 'cases' && state.target) {
+        updateTargetLabel();
+      }
+    });
+
     api.canvas.addEventListener('pointerdown', (e) => {
-      if (!state.active) return;
+      if (!state.active || !state.runActive) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+
       activePointers.set(e.pointerId, {
         startX: e.clientX,
         startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
         maxDist: 0,
         pointerType: e.pointerType || 'mouse',
         downTime: performance.now(),
       });
+
+      clearTimeout(longPressTimer);
+      longPressShown = false;
+
       if (activePointers.size > 1) {
         multiTouchGesture = true;
+        hideHoverChip();
+        return;
+      }
+
+      if (e.pointerType !== 'mouse') {
+        const pid = e.pointerId;
+        longPressTimer = setTimeout(() => {
+          const info = activePointers.get(pid);
+          if (!info || activePointers.size !== 1 || multiTouchGesture || info.maxDist >= 12) return;
+          const hit = pickFrontStructure(info.lastX, info.lastY);
+          if (hit) {
+            longPressShown = true;
+            showHoverChip(hit);
+          }
+        }, 380);
       }
     });
 
     window.addEventListener('pointermove', (e) => {
       const info = activePointers.get(e.pointerId);
       if (!info) return;
+      info.lastX = e.clientX;
+      info.lastY = e.clientY;
       const d = Math.hypot(e.clientX - info.startX, e.clientY - info.startY);
       if (d > info.maxDist) info.maxDist = d;
+      if (info.maxDist >= (info.pointerType === 'touch' ? 12 : 6)) {
+        clearTimeout(longPressTimer);
+      }
     });
 
     window.addEventListener('pointercancel', (e) => {
       if (!activePointers.has(e.pointerId)) return;
       activePointers.delete(e.pointerId);
+      clearTimeout(longPressTimer);
       if (activePointers.size === 0) {
         multiTouchGesture = false;
+        longPressShown = false;
       }
     });
 
@@ -2015,31 +2339,54 @@
       const info = activePointers.get(e.pointerId);
       if (!info) return;
       activePointers.delete(e.pointerId);
+      clearTimeout(longPressTimer);
 
       const wasMulti = multiTouchGesture;
       if (activePointers.size === 0) {
         multiTouchGesture = false;
       }
 
-      if (!state.active || wasMulti || e.target !== api.canvas) return;
+      if (!state.active || !state.runActive || wasMulti || e.target !== api.canvas) return;
+      if (longPressShown) {
+        longPressShown = false;
+        return;
+      }
+
       const dist = Math.max(info.maxDist, Math.hypot(e.clientX - info.startX, e.clientY - info.startY));
       const threshold = info.pointerType === 'touch' ? 12 : 6;
       if (dist >= threshold) return;
       if (info.pointerType === 'touch' && performance.now() - info.downTime > 600) return;
-      if (state.playMode === 'mission' && state.missionStatus !== 'playing') return;
-      if (state.tool === 'none') return;
+      if (state.playMode === 'cases' && state.missionStatus !== 'playing') return;
 
       const hit = pickFrontStructure(e.clientX, e.clientY);
-      if (state.tool === 'scalpel') {
-        handleScalpelClick(hit);
-      } else if (state.tool === 'peel') {
-        if (hit) handleLayerPeelClick();
+      if (state.tool === 'remove') {
+        handleRemoveClick(hit);
       } else if (state.tool === 'probe') {
         handleProbeClick(hit);
       }
     });
 
-    // Keyboard shortcuts for Dissect tools (1-4, Ctrl+Z)
+    api.canvas.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'mouse') hideHoverChip();
+    });
+
+    api.canvas.addEventListener('pointermove', (e) => {
+      if (!state.active || !state.runActive) return;
+      if (e.pointerType === 'touch' || e.buttons !== 0 || activePointers.size > 0) {
+        if (e.buttons !== 0) hideHoverChip();
+        return;
+      }
+      lastMouseEv = e;
+      if (hoverRafPending) return;
+      hoverRafPending = true;
+      requestAnimationFrame(() => {
+        hoverRafPending = false;
+        if (!state.active || !state.runActive || !lastMouseEv) return;
+        const hit = pickFrontStructure(lastMouseEv.clientX, lastMouseEv.clientY);
+        showHoverChip(hit);
+      });
+    });
+
     window.addEventListener('keydown', (e) => {
       if (!state.active || api.isModalOpen()) return;
       const tag = e.target && e.target.tagName;
@@ -2056,18 +2403,13 @@
       }
 
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const canAct = state.playMode === 'sandbox' || state.missionStatus === 'playing';
+      const canAct = state.runActive && (state.playMode === 'sandbox' || state.missionStatus === 'playing');
       if (!canAct) return;
 
-      if (e.key === '1') {
-        setTool('scalpel');
-      } else if (e.key === '2') {
-        setTool('peel');
-      } else if (e.key === '3') {
-        setTool('probe');
-      } else if (e.key === '4') {
-        restoreStructure();
-      }
+      if (e.key === '1') setTool('remove');
+      else if (e.key === '2') handlePeelLayer();
+      else if (e.key === '3') setTool('probe');
+      else if (e.key === '4') restoreStructure();
     });
   });
 })();
